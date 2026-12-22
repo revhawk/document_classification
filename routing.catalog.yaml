@@ -1,0 +1,41 @@
+version: "1.0"
+settings:
+  default_confidence_threshold: 0.85
+  min_ambiguous_threshold: 0.60
+  extract_max_bytes: 5242880  # 5 MB read cap for safety
+
+categories:
+  financial_reports:
+    display_name: "Financial & Audit Reports"
+    target_path: "/archive/finance/audits/"
+    description: >
+      Financial statements, balance sheets, annual reports, quarterly filings,
+      income statements, auditor opinions, tax filings, and general ledger summaries.
+    
+  legal_contracts:
+    display_name: "Legal Contracts & Agreements"
+    target_path: "/archive/legal/contracts/"
+    description: >
+      Legal agreements, non-disclosure agreements (NDAs), master service agreements (MSAs),
+      statement of work (SOW), amendments, terms of service, and executed consent decrees.
+
+  human_resources:
+    display_name: "Human Resources & Payroll"
+    target_path: "/archive/hr/records/"
+    description: >
+      Employee onboarding forms, performance reviews, payroll summaries, benefits documentation,
+      offer letters, termination notices, and internal HR policy acknowledgments.
+
+  technical_docs:
+    display_name: "Technical Architecture & Engineering"
+    target_path: "/archive/engineering/specs/"
+    description: >
+      Software architecture designs, API documentation, engineering specifications, database schemas,
+      infrastructure diagrams, security compliance audits, and system runbooks.
+
+  vendor_invoices:
+    display_name: "Vendor Invoices & Receipts"
+    target_path: "/archive/ap/invoices/"
+    description: >
+      Accounts payable invoices, vendor billing statements, purchase orders, receipts, remittance advice,
+      and payment confirmation notes.
