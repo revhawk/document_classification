@@ -1,41 +1,220 @@
-version: "1.0"
+version: "2.0"
+
+# ==============================================================================
+# AWS Data Locality Configuration (STRICT SINGLE-REGION: UK OR Ireland ONLY)
+# ==============================================================================
+# Strictly pins ALL model inference and OCR calls to ONE chosen AWS region:
+#   - eu-west-2 (London, UK)  OR
+#   - eu-west-1 (Dublin, Ireland)
+# Cross-region inference profiles (eu.*, global.*, us.*, apac.*, jp.*, au.*) and
+# inference-profile ARNs are UNCONDITIONALLY BLOCKED (zero escape hatch) because
+# even eu.* profiles route payloads outside UK/Ireland (Frankfurt, Paris, etc.).
+# See AWS_UK_IRELAND_MODELS.md for verified single-region models, VPC endpoints,
+# AWS CLI verification commands, and IAM/SCP guardrails.
+aws_locality:
+  region: "eu-west-2"
+  allowed_regions:
+    - "eu-west-2"
+    - "eu-west-1"
+  strict_single_region: true
+
+  # Classifier backend (all backends stay strictly inside the single pinned `region`):
+  #   - "bedrock":           Single-region AWS Bedrock Converse API (native ON_DEMAND only)
+  #   - "sagemaker_runtime": Native in-region Amazon SageMaker AI endpoint invoked via
+  #                          boto3 sagemaker-runtime over AWS IAM / PrivateLink (no HTTP port)
+  #   - "sagemaker_vllm":    Self-hosted OpenAI-compatible vLLM server inside your pinned-region
+  #                          AWS VPC (EC2/EKS/SageMaker) over private IP or regional endpoint
+  backend: "bedrock"
+
+  # Verified single-region ON_DEMAND Bedrock model ID (active in both eu-west-2 & eu-west-1):
+  #   - Default (fast, low-cost 70k-doc classification): "mistral.ministral-3-8b-instruct"
+  #   - Higher-capacity single-region ON_DEMAND alternatives (both eu-west-2 & eu-west-1):
+  #       "mistral.ministral-3-14b-instruct", "qwen.qwen3-32b-v1:0",
+  #       "openai.gpt-oss-20b-1:0", "openai.gpt-oss-120b-1:0",
+  #       "google.gemma-3-12b-it", "google.gemma-3-27b-it"
+  #   - Avoid "anthropic.claude-3-haiku-20240307-v1:0" (EOL in eu-west-2) and any eu.*/global.* profile.
+  # Verify live in your AWS account via `--verify-model-locality` or:
+  #   aws bedrock list-foundation-models --region eu-west-2 --by-inference-type ON_DEMAND
+  bedrock_model_id: "mistral.ministral-3-8b-instruct"
+
+  # Used when backend == "sagemaker_runtime":
+  # Exact Amazon SageMaker AI real-time endpoint name deployed in your pinned `region`
+  # (e.g., DJL/LMI vLLM container running Qwen/Qwen2.5-7B-Instruct on ml.g6.xlarge).
+  sagemaker_runtime_endpoint: ""
+
+  # Used when backend == "sagemaker_vllm":
+  # Must resolve to an RFC1918 private VPC IP/DNS or strictly `*.<region>.amazonaws.com`
+  # / `*.<region>.vpce.amazonaws.com` matching the single pinned `region`.
+  sagemaker_vllm_endpoint: ""
+  sagemaker_vllm_model_name: "Qwen/Qwen2.5-7B-Instruct"
+
+  # OCR hook for scanned/image-only PDFs (strictly aligned with the single pinned `region`):
+  #   - "stub":      Read-only triage only (marks scanned_needs_ocr without calling OCR)
+  #   - "textract":  AWS Textract strictly in the single pinned `region` (eu-west-2 OR eu-west-1)
+  #   - "local_vpc": In-VPC container OCR (PaddleOCR / Tesseract / Docling) with zero egress
+  ocr_backend: "stub"
+
+# ==============================================================================
+# Extraction, Guardrail & Routing Settings
+# ==============================================================================
 settings:
-  default_confidence_threshold: 0.85
-  min_ambiguous_threshold: 0.60
-  extract_max_bytes: 5242880  # 5 MB read cap for safety
+  min_file_bytes: 128
+  extract_max_bytes: 5242880        # 5 MB safety read cap
+  min_text_chars: 20                # Zero-cost guardrail threshold
+  max_text_chars: 12000             # Head + tail snippet budget sent to classifier
+  pdf_max_pages_to_scan: 5          # Scan up to first 5 pages + last page
+  auto_apply_threshold: 0.85        # >= 0.85 -> AUTO_APPLY
+  review_threshold: 0.60            # 0.60..0.85 -> REVIEW_AMBIGUOUS / _manual_review
+  readability_threshold: 0.40       # < 0.40 -> UNREADABLE_SOURCE (score = 0.00)
+  min_margin_threshold: 0.15        # top1 - top2 < 0.15 -> REVIEW_AMBIGUOUS
+  in_scope_threshold: 0.45          # < 0.45 -> NEW_CATEGORY_CANDIDATE
+  max_concurrency: 25
+  batch_size: 1000
 
-categories:
-  financial_reports:
-    display_name: "Financial & Audit Reports"
-    target_path: "/archive/finance/audits/"
-    description: >
-      Financial statements, balance sheets, annual reports, quarterly filings,
-      income statements, auditor opinions, tax filings, and general ledger summaries.
-    
-  legal_contracts:
-    display_name: "Legal Contracts & Agreements"
-    target_path: "/archive/legal/contracts/"
-    description: >
-      Legal agreements, non-disclosure agreements (NDAs), master service agreements (MSAs),
-      statement of work (SOW), amendments, terms of service, and executed consent decrees.
+# ==============================================================================
+# Stage-0 Deterministic Fast-Path Rules (Zero Model Cost)
+# ==============================================================================
+# High-precision patterns discovered during pre-flight sampling. Matches bypass
+# LLM/Bedrock inference entirely and route deterministically with score 1.0.
+deterministic_rules:
+  - name: "us_form_w2"
+    route: ["Finance", "Taxation", "Payroll_Tax"]
+    patterns:
+      - "(?i)form\\s+w-?2\\b.*wage\\s+and\\s+tax\\s+statement"
+  - name: "mutual_nda_header"
+    route: ["Legal", "Contracts", "NDAs"]
+    patterns:
+      - "(?i)^\\s*mutual\\s+non-?disclosure\\s+agreement\\b"
 
-  human_resources:
+# ==============================================================================
+# 3-Tier Hierarchical Folder Taxonomy (OpenText Target Paths)
+# ==============================================================================
+taxonomy:
+  Finance:
+    display_name: "Finance & Accounting"
+    target_path: "/archive/finance/"
+    description: >
+      Financial statements, accounts payable invoices, receipts, utility bills,
+      corporate or payroll tax filings, and financial audit reports.
+      Excludes commercial legal contracts and software/security engineering specs.
+    children:
+      Accounts_Payable:
+        target_path: "/archive/finance/accounts_payable/"
+        description: >
+          Vendor invoices, billing statements, purchase orders, receipts,
+          remittance advice, and recurring operational utility bills.
+        children:
+          Vendor_Invoices:
+            target_path: "/archive/finance/accounts_payable/vendor_invoices/"
+            description: "Third-party vendor bills, accounts payable invoices, purchase orders, and payment receipts."
+          Utility_Bills:
+            target_path: "/archive/finance/accounts_payable/utility_bills/"
+            description: "Electricity, gas, water, telecom, internet, and recurring facility utility bills."
+      Financial_Audits:
+        target_path: "/archive/finance/audits/"
+        description: >
+          Balance sheets, income statements, annual or quarterly financial reports,
+          general ledger summaries, and external financial auditor opinions.
+        children:
+          Statements:
+            target_path: "/archive/finance/audits/statements/"
+            description: "Annual reports, quarterly filings, balance sheets, P&L statements, and general ledgers."
+          Auditor_Opinions:
+            target_path: "/archive/finance/audits/opinions/"
+            description: "Independent financial auditor reports, statutory financial audit opinions, and letters."
+      Taxation:
+        target_path: "/archive/finance/taxation/"
+        description: "Government tax declarations, corporate tax returns, withholdings, and payroll tax filings."
+        children:
+          Corporate_Tax:
+            target_path: "/archive/finance/taxation/corporate_tax/"
+            description: "Annual corporate income tax returns, VAT returns, and HMRC/IRS corporate filings."
+          Payroll_Tax:
+            target_path: "/archive/finance/taxation/payroll_tax/"
+            description: "P60, P45, W-2, 1099, PAYE, and employer payroll tax records."
+
+  HR:
     display_name: "Human Resources & Payroll"
-    target_path: "/archive/hr/records/"
+    target_path: "/archive/hr/"
     description: >
-      Employee onboarding forms, performance reviews, payroll summaries, benefits documentation,
-      offer letters, termination notices, and internal HR policy acknowledgments.
+      Employee lifecycle documents including recruitment, resumes, interview evaluations,
+      onboarding forms, offer letters, payroll summaries, performance reviews, benefits,
+      and signed internal HR policy acknowledgments.
+    children:
+      Recruitment:
+        target_path: "/archive/hr/recruitment/"
+        description: "Candidate applications, CVs/resumes, interview feedback forms, and hiring scorecards."
+        children:
+          Resumes:
+            target_path: "/archive/hr/recruitment/resumes/"
+            description: "Candidate CVs, resumes, and job application profiles."
+          Interview_Evaluations:
+            target_path: "/archive/hr/recruitment/interview_evaluations/"
+            description: "Interviewer feedback scorecards, candidate assessment notes, and hiring decisions."
+      Personnel:
+        target_path: "/archive/hr/personnel/"
+        description: "Active/former employee records, offer letters, onboarding, appraisals, payroll summaries, and policy sign-offs."
+        children:
+          Performance_Reviews:
+            target_path: "/archive/hr/personnel/performance_reviews/"
+            description: "Annual staff appraisals, mid-year reviews, and performance improvement plans."
+          Onboarding_And_Policies:
+            target_path: "/archive/hr/personnel/onboarding_and_policies/"
+            description: "Offer letters, onboarding checklists, termination notices, benefits enrollment, and signed HR policies."
 
-  technical_docs:
+  Legal:
+    display_name: "Legal Contracts & Compliance"
+    target_path: "/archive/legal/"
+    description: >
+      Executed or draft legal agreements, NDAs, MSAs, SOWs, amendments, terms of service,
+      consent decrees, regulatory agency filings, and legal/governance compliance records.
+      Excludes accounts payable invoices and software architecture runbooks.
+    children:
+      Contracts:
+        target_path: "/archive/legal/contracts/"
+        description: "Binding commercial contracts, NDAs, master service agreements, SOWs, and contract amendments."
+        children:
+          NDAs:
+            target_path: "/archive/legal/contracts/ndas/"
+            description: "Mutual and unilateral non-disclosure and confidentiality agreements."
+          Service_Agreements:
+            target_path: "/archive/legal/contracts/service_agreements/"
+            description: "Master service agreements (MSAs), statements of work (SOWs), SLAs, and vendor contracts."
+      Compliance:
+        target_path: "/archive/legal/compliance/"
+        description: "Statutory regulatory submissions, permits, consent decrees, and legal governance audits."
+        children:
+          Regulatory_Filings:
+            target_path: "/archive/legal/compliance/regulatory_filings/"
+            description: "Government regulatory filings, data protection notices, permits, and executed consent decrees."
+          Governance_Audits:
+            target_path: "/archive/legal/compliance/governance_audits/"
+            description: "Legal, regulatory, and corporate governance compliance audit findings."
+
+  Engineering:
     display_name: "Technical Architecture & Engineering"
-    target_path: "/archive/engineering/specs/"
+    target_path: "/archive/engineering/"
     description: >
-      Software architecture designs, API documentation, engineering specifications, database schemas,
-      infrastructure diagrams, security compliance audits, and system runbooks.
-
-  vendor_invoices:
-    display_name: "Vendor Invoices & Receipts"
-    target_path: "/archive/ap/invoices/"
-    description: >
-      Accounts payable invoices, vendor billing statements, purchase orders, receipts, remittance advice,
-      and payment confirmation notes.
+      Software architecture designs, API specifications, database schemas, infrastructure
+      diagrams, technical IT security/penetration-test reports, and operational system runbooks.
+    children:
+      Architecture_And_Specs:
+        target_path: "/archive/engineering/specs/"
+        description: "System design docs, RFCs, API documentation, database schemas, and infrastructure diagrams."
+        children:
+          API_And_Schemas:
+            target_path: "/archive/engineering/specs/api_and_schemas/"
+            description: "REST/GraphQL API specs, OpenAPI definitions, and database ER/table schemas."
+          System_Designs:
+            target_path: "/archive/engineering/specs/system_designs/"
+            description: "Software architecture documents, RFCs, cloud network topologies, and infrastructure diagrams."
+      Operations_And_Security:
+        target_path: "/archive/engineering/operations/"
+        description: "Production runbooks, incident postmortems, and technical IT security/penetration assessments."
+        children:
+          Runbooks:
+            target_path: "/archive/engineering/operations/runbooks/"
+            description: "Operational SRE runbooks, deployment SOPs, disaster recovery procedures, and postmortems."
+          Security_Assessments:
+            target_path: "/archive/engineering/operations/security_assessments/"
+            description: "Technical security reviews, penetration test reports, SOC2/ISO technical controls, and vulnerability scans."

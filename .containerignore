@@ -1,0 +1,25 @@
+# Exclude VCS, secrets, local state, test caches, and document corpora from container builds
+.git
+.gitignore
+.env
+.env.*
+*.pem
+*.key
+.aws
+__pycache__
+*.py[cod]
+.pytest_cache
+.coverage
+*.db
+*.db-wal
+*.db-shm
+*.xlsx
+*.csv
+*.jsonl
+*.html
+unclassified_documents_70k/
+incoming_pdfs/
+incoming_docs/
+sample_docs/
+output/
+logs/

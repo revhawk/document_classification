@@ -1,0 +1,154 @@
+name: CI & Deploy Locality Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      aws_region:
+        description: "Single pinned AWS region (strictly eu-west-2 or eu-west-1)"
+        type: choice
+        default: "eu-west-2"
+        options:
+          - "eu-west-2"
+          - "eu-west-1"
+      run_aws_locality_check:
+        description: "Run live £0.00 Bedrock single-region ON_DEMAND verification via AWS OIDC"
+        type: boolean
+        default: true
+
+# Strict least privilege by default
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-and-locality-tests:
+    name: Unit, Triage & Single-Region Locality Tests (£0.00)
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: eu-west-2
+      AWS_DEFAULT_REGION: eu-west-2
+      AWS_EC2_METADATA_DISABLED: "true"
+      LANGSMITH_TRACING: "false"
+      LANGCHAIN_TRACING_V2: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install runtime OS library (libmagic1) & Python dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libmagic1
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run pytest verification suite
+        run: pytest -v
+
+  container-security-and-build-test:
+    name: Hardened Container Build, Scan & Air-Gapped Test (£0.00)
+    runs-on: ubuntu-latest
+    needs: unit-and-locality-tests
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Lint Containerfile with Hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Containerfile
+          # DL3008/DL3013: dev Containerfile uses version ranges; see SECURE_DOCKER_BUILD_GUIDE.md for hash-locked prod builds
+          ignore: DL3008,DL3013
+          failure-threshold: error
+
+      - name: Build multi-stage container image
+        run: docker build -f Containerfile -t doc-classifier:ci .
+
+      - name: Scan built image for HIGH/CRITICAL CVEs with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: "doc-classifier:ci"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: "os,library"
+          severity: "CRITICAL,HIGH"
+
+      - name: Verify non-root user (UID 10001) & hardened air-gapped pytest run
+        run: |
+          USER_ID=$(docker run --rm --network=none --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --cap-drop=ALL --security-opt=no-new-privileges:true \
+            doc-classifier:ci id -u)
+          echo "Container UID: ${USER_ID}"
+          test "${USER_ID}" = "10001"
+
+          docker run --rm --network=none --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --cap-drop=ALL --security-opt=no-new-privileges:true \
+            doc-classifier:ci
+
+  deploy-aws-locality-verify:
+    name: Deploy-Time AWS UK/Ireland Model Locality Check (£0.00)
+    runs-on: ubuntu-latest
+    needs: container-security-and-build-test
+    # Runs automatically on push to main (or manual dispatch) ONLY when AWS_DEPLOY_ROLE_ARN repo variable is set.
+    # Uses GitHub OIDC -> short-lived STS credentials (zero long-lived AWS keys stored in GitHub).
+    if: >-
+      vars.AWS_DEPLOY_ROLE_ARN != '' &&
+      (
+        (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+        (github.event_name == 'workflow_dispatch' && inputs.run_aws_locality_check == true)
+      )
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TARGET_AWS_REGION: ${{ inputs.aws_region || vars.AWS_PINNED_REGION || 'eu-west-2' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Assert target region is strictly UK (eu-west-2) or Ireland (eu-west-1)
+        run: |
+          if [[ "${TARGET_AWS_REGION}" != "eu-west-2" && "${TARGET_AWS_REGION}" != "eu-west-1" ]]; then
+            echo "ERROR: Region '${TARGET_AWS_REGION}' violates UK/Ireland single-region locality."
+            exit 1
+          fi
+          echo "Verified pinned AWS region: ${TARGET_AWS_REGION}"
+
+      - name: Assume least-privilege AWS IAM role via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.TARGET_AWS_REGION }}
+
+      - name: Build container image
+        run: docker build -f Containerfile -t doc-classifier:deploy-check .
+
+      - name: Verify native single-region ON_DEMAND Bedrock model availability (£0.00)
+        run: |
+          docker run --rm --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --cap-drop=ALL --security-opt=no-new-privileges:true \
+            -e AWS_ACCESS_KEY_ID \
+            -e AWS_SECRET_ACCESS_KEY \
+            -e AWS_SESSION_TOKEN \
+            -e AWS_REGION="${TARGET_AWS_REGION}" \
+            -e AWS_DEFAULT_REGION="${TARGET_AWS_REGION}" \
+            doc-classifier:deploy-check \
+            python run_remediation_batch.py \
+              --region "${TARGET_AWS_REGION}" \
+              --verify-model-locality

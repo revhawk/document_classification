@@ -1,0 +1,32 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# Secrets & local environment overrides
+.env
+.env.*
+*.pem
+*.key
+.aws/
+
+# Runtime SQLite ledgers, manifests, reports & local document corpora
+*.db
+*.db-wal
+*.db-shm
+*.xlsx
+*.csv
+*.jsonl
+verification_dashboard.html
+unclassified_documents_70k/
+incoming_pdfs/
+incoming_docs/
+sample_docs/
+output/
+logs/
+sbom*.json
