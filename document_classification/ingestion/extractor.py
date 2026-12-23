@@ -25,7 +25,7 @@ from typing import Any, Dict, Optional
 import fitz  # PyMuPDF
 from bs4 import BeautifulSoup
 
-from ocr_hooks import OCRHook, StubOCRHook
+from document_classification.ingestion.ocr_hooks import OCRHook, StubOCRHook
 
 SUPPORTED_EXTENSIONS: frozenset[str] = frozenset({".pdf", ".html", ".htm", ".docx", ".txt"})
 

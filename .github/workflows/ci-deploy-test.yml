@@ -54,8 +54,15 @@ jobs:
           sudo apt-get install -y --no-install-recommends libmagic1
           uv sync --frozen --no-install-project
 
-      - name: Run pytest verification suite
-        run: uv run pytest -v
+      - name: Run 4-tier pytest suite (Unit, Contract, Integration, E2E)
+        run: |
+          uv run pytest -v tests/unit
+          uv run pytest -v tests/contract
+          uv run pytest -v tests/integration
+          uv run pytest -v tests/e2e
+
+      - name: Run security & guardrail mutation tests
+        run: uv run python tests/mutation_test.py
 
   container-security-and-build-test:
     name: Hardened Container Build, Scan & Air-Gapped Test (£0.00)
@@ -86,7 +93,7 @@ jobs:
           vuln-type: "os,library"
           severity: "CRITICAL,HIGH"
 
-      - name: Verify non-root user (UID 10001) & hardened air-gapped pytest run
+      - name: Verify non-root user (UID 10001) & hardened air-gapped 5-tier tests
         run: |
           USER_ID=$(docker run --rm --network=none --read-only \
             --tmpfs /tmp:rw,noexec,nosuid,size=64m \
@@ -98,7 +105,12 @@ jobs:
           docker run --rm --network=none --read-only \
             --tmpfs /tmp:rw,noexec,nosuid,size=64m \
             --cap-drop=ALL --security-opt=no-new-privileges:true \
-            doc-classifier:ci
+            doc-classifier:ci pytest -v tests/unit tests/contract tests/integration tests/e2e
+
+          docker run --rm --network=none --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=128m \
+            --cap-drop=ALL --security-opt=no-new-privileges:true \
+            doc-classifier:ci python tests/mutation_test.py
 
   deploy-aws-locality-verify:
     name: Deploy-Time AWS UK/Ireland Model Locality Check (£0.00)
@@ -149,6 +161,6 @@ jobs:
             -e AWS_REGION="${TARGET_AWS_REGION}" \
             -e AWS_DEFAULT_REGION="${TARGET_AWS_REGION}" \
             doc-classifier:deploy-check \
-            python run_remediation_batch.py \
+            python -m document_classification.pipeline.batch_runner \
               --region "${TARGET_AWS_REGION}" \
               --verify-model-locality

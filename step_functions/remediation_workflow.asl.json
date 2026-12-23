@@ -1,0 +1,132 @@
+{
+  "Comment": "Option 2 High-Throughput Document Classification Workflow (10-Min 80k-Doc Target, Strict Single-Region eu-west-2 / eu-west-1). Uses Distributed Map with EXPRESS child workflows and ItemBatcher=50 (~$0.06-$0.15 Step Functions cost for 80k docs).",
+  "StartAt": "ProcessDocumentCorpus",
+  "States": {
+    "ProcessDocumentCorpus": {
+      "Type": "Map",
+      "MaxConcurrency": 200,
+      "ItemReader": {
+        "Resource": "arn:aws:states:::s3:listObjectsV2",
+        "Parameters": {
+          "Bucket.$": "$.source_bucket",
+          "Prefix.$": "$.source_prefix"
+        }
+      },
+      "ItemBatcher": {
+        "MaxItemsPerBatch": 50,
+        "BatchInput": {
+          "run_id.$": "$.run_id",
+          "source_bucket.$": "$.source_bucket",
+          "reclassify_only.$": "$.reclassify_only"
+        }
+      },
+      "ItemProcessor": {
+        "ProcessorConfig": {
+          "Mode": "DISTRIBUTED",
+          "ExecutionType": "EXPRESS"
+        },
+        "StartAt": "TriageAndExtractBatch",
+        "States": {
+          "TriageAndExtractBatch": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::lambda:invoke",
+            "OutputPath": "$.Payload",
+            "Parameters": {
+              "FunctionName": "${TriageExtractLambdaArn}",
+              "Payload.$": "$"
+            },
+            "Retry": [
+              {
+                "ErrorEquals": [
+                  "Lambda.ServiceException",
+                  "Lambda.AWSLambdaException",
+                  "Lambda.TooManyRequestsException"
+                ],
+                "IntervalSeconds": 2,
+                "MaxAttempts": 4,
+                "BackoffRate": 2.0
+              }
+            ],
+            "Next": "HasScannedPdfs"
+          },
+          "HasScannedPdfs": {
+            "Type": "Choice",
+            "Choices": [
+              {
+                "Variable": "$.has_scanned_pdfs",
+                "BooleanEquals": true,
+                "Next": "RunOcrBatch"
+              }
+            ],
+            "Default": "ClassifyBatch"
+          },
+          "RunOcrBatch": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::lambda:invoke",
+            "OutputPath": "$.Payload",
+            "Parameters": {
+              "FunctionName": "${OcrLambdaArn}",
+              "Payload.$": "$"
+            },
+            "Retry": [
+              {
+                "ErrorEquals": [
+                  "Lambda.ServiceException",
+                  "Lambda.TooManyRequestsException",
+                  "Textract.ThrottlingException"
+                ],
+                "IntervalSeconds": 2,
+                "MaxAttempts": 5,
+                "BackoffRate": 2.0
+              }
+            ],
+            "Next": "ClassifyBatch"
+          },
+          "ClassifyBatch": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::lambda:invoke",
+            "OutputPath": "$.Payload",
+            "Parameters": {
+              "FunctionName": "${ClassifyLambdaArn}",
+              "Payload.$": "$"
+            },
+            "Retry": [
+              {
+                "ErrorEquals": [
+                  "Lambda.ServiceException",
+                  "Lambda.TooManyRequestsException",
+                  "ThrottlingException"
+                ],
+                "IntervalSeconds": 2,
+                "MaxAttempts": 6,
+                "BackoffRate": 2.0
+              }
+            ],
+            "End": true
+          }
+        }
+      },
+      "ResultWriter": {
+        "Resource": "arn:aws:states:::s3:putObject",
+        "Parameters": {
+          "Bucket.$": "$.work_bucket",
+          "Prefix": "step-functions-results/"
+        }
+      },
+      "ResultPath": "$.map_result",
+      "Next": "ExportFinalExcelManifest"
+    },
+    "ExportFinalExcelManifest": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "OutputPath": "$.Payload",
+      "Parameters": {
+        "FunctionName": "${ExportExcelLambdaArn}",
+        "Payload": {
+          "run_id.$": "$.run_id"
+        }
+      },
+      "End": true
+    }
+  }
+}

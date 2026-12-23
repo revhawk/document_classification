@@ -1,50 +1,54 @@
-# UK/Ireland AWS Document Classification & Remediation Pipeline
+# `document_classification` — UK/Ireland AWS Document Classification Pipeline
 
-A read-only, multi-format enterprise document classification pipeline (`.pdf`, `.docx`, `.html`, `.txt`) built on **LangGraph**, **PyMuPDF**, and **strict single-region AWS** (`eu-west-2` London **OR** `eu-west-1` Ireland).
+A modular, read-only, multi-format enterprise document classification pipeline (`.pdf`, `.docx`, `.html`, `.txt`) built on **LangGraph**, **PyMuPDF**, **AWS Step Functions Distributed Map + Split Lambdas**, and **strict single-region AWS** (`eu-west-2` London **OR** `eu-west-1` Ireland).
 
-Source documents are **never modified, moved, or deleted**. Every run outputs OpenText-ready manifests (`remediation_manifest.xlsx` & `remediation_manifest.csv`), a resumable SQLite WAL ledger, SHA-256 integrity/duplicate audits, Cochran stratified verification samples, and an offline HTML verification dashboard.
-
----
-
-## Key Safeguards
-* **Strict Single-Region UK/Ireland Data Locality ([locality.py](file:///home/reg/Coding/document_classification/locality.py)):** Unconditionally blocks non-UK/Ireland regions, cross-region drift between `eu-west-2` and `eu-west-1`, Bedrock cross-region inference profiles (`eu.*`, `global.*`, `*:inference-profile/*`), external SaaS APIs, and public LangSmith tracing.
-* **True Zero-Cost Pre-Classification Guardrails:** Size checks (`<128 B` / `>5 MB`), SQLite idempotency + SHA-256 content-duplicate reuse, multi-format triage + pluggable OCR hook stub for scanned PDFs ([ocr_hooks.py](file:///home/reg/Coding/document_classification/ocr_hooks.py)), and Stage-0 deterministic rules all execute **before** calling any model.
-* **3-Stage Hierarchical LangGraph Routing ([classifier_chain.py](file:///home/reg/Coding/document_classification/classifier_chain.py)):** Classifies `L1 -> L2 -> L3` against externalized [routing.catalog.yaml](file:///home/reg/Coding/document_classification/routing.catalog.yaml) with readability gating (`UNREADABLE_SOURCE` = `0.00`), open-set OOD detection (`NEW_CATEGORY_CANDIDATE`), margin checks, and partial-path `_manual_review` halting.
-* **In-Region AWS Backends:** Supports single-region `ON_DEMAND` Amazon Bedrock (`mistral.ministral-3-8b-instruct` default), native `sagemaker_runtime` (IAM/PrivateLink), and in-VPC `sagemaker_vllm`.
+Source documents are **never modified, moved, or deleted**. Every run writes sharded per-document JSON sidecars (`file_id`), **lock-free individual batch progress files** aggregated into `overall_progress.json` (ADR-006), a DynamoDB/SQLite ledger, live Web HITL review progress bars, OpenText-ready manifests (`remediation_manifest.xlsx` & `remediation_manifest.csv`), SHA-256 integrity/duplicate audits, and Cochran stratified verification samples.
 
 ---
 
-## Quickstart — Local Container CLI (`./build.sh`)
+## Modular Package Structure
 
-Matches the ephemeral Podman/Docker workflow from `AWS_chatbot_experiment`, upgraded with multi-stage non-root builds (`UID 10001`), `--read-only` rootfs, `--cap-drop=ALL`, and OCI labels.
-
-```bash
-cp config.env.example config.env          # Optional: customize AWS_REGION, tags, paths
-
-./build.sh build                          # Build multi-stage Containerfile (auto-detects Podman/Docker)
-./build.sh test                           # Stage 1 (£0.00): 36 offline air-gapped tests
-./build.sh preflight ./sample_docs        # Stage 2 (£0.00): offline read-only triage & dedup scan
-./build.sh verify-aws                     # Stage 3 (£0.00): live single-region Bedrock ON_DEMAND check
-./build.sh dry-run ./sample_docs          # Stage 4 (<£0.01): 5-10 doc dry-run + offline HTML dashboard
-./build.sh scan                           # £0.00: Hadolint + Trivy + base digest security check
-./build.sh discover-aws                   # £0.00: list all tagged AWS services & single-region models
+```text
+document_classification/
+├── core/            # locality.py — UK/Ireland single-region guardrails
+├── ingestion/       # extractor.py, ocr_hooks.py, entity_extractor.py
+├── storage/         # sidecar.py, progress.py (individual lock-free files), ledger.py
+├── classification/  # classifier_chain.py — Bedrock/SageMaker/Mock + LangGraph
+├── pipeline/        # batch_runner.py, pipeline_ops.py, handlers.py
+├── validation/      # validate_pipeline.py, mock_dataset.py, holdout.py
+└── hitl/            # app.py — Web HITL Review & Live Per-Lambda Progress Dashboard
 ```
 
 ---
 
-## Optional AWS Resource Group & Tagging (`./deploy.sh` / `./teardown.sh`)
+## Clean Separation of Scripts
+| Script | Responsibility | AWS Cost |
+| :--- | :--- | :---: |
+| **[build.sh](build.sh)** | Build `uv` container image, Hadolint/Trivy scan, and run all **5 test tiers** (Unit, Contract, Integration, E2E, Mutation) locally | **£0.00** |
+| **[run.sh](run.sh)** | Execute mock runs, pre-flight scans, live `eu-west-2`/`eu-west-1` verify/dry-runs, sidecar re-classification, and Web HITL dashboard | **£0.00 – <£0.01** |
+| **[deploy.sh](deploy.sh)** / **[teardown.sh](teardown.sh)** | Provision & tear down lightweight tagged AWS services + **AWS Resource Group** | **£0.00 idle** |
 
-To provision lightweight **£0-idle** supporting AWS services (CloudWatch Log Group, least-privilege single-region IAM Execution Role, optional S3 manifest bucket & ECR repo) **all consistently tagged** (`Project`, `Stage`, `Stack`, `CostCentre`, `ResourceID`, `DataLocality`) and grouped in one **AWS Resource Group** console view:
+---
+
+## Quickstart (Build → Test → Run → HITL)
 
 ```bash
-./deploy.sh                               # Interactive plan + tag + create AWS Resource Group
-./build.sh discover-aws                   # List all grouped services and ARNs in one table
-./teardown.sh                             # Cleanly delete all provisioned AWS resources
+# 1. Build image, scan, and run all 5 test tiers locally (Unit, Contract, Integration, E2E, Mutation)
+./build.sh all
+
+# 2. Run end-to-end synthetic mock pipeline (produces JSON sidecars, progress_events/*.json, overall_progress.json, Excel & holdout report)
+./run.sh mock-run
+
+# 3. Open the Web HITL Review & Live Overall/Per-Lambda Progress Dashboard (http://127.0.0.1:8080)
+./run.sh hitl
 ```
 
 ---
 
-## Guides & Reference
-* [AWS_UK_IRELAND_MODELS.md](file:///home/reg/Coding/document_classification/AWS_UK_IRELAND_MODELS.md) — Verified single-region `ON_DEMAND` models (`eu-west-2` vs `eu-west-1`), SageMaker/vLLM in-VPC setup, PrivateLink VPC endpoints, and IAM/SCP policies.
-* [SECURE_DOCKER_BUILD_GUIDE.md](file:///home/reg/Coding/document_classification/SECURE_DOCKER_BUILD_GUIDE.md) — Side-by-side security learning guide comparing lab `Containerfile` builds against hardened production container builds and AWS Fargate deployment.
-* [.github/workflows/ci-deploy-test.yml](file:///home/reg/Coding/document_classification/.github/workflows/ci-deploy-test.yml) — GitHub Actions CI (unit tests, Hadolint, Trivy, air-gapped container tests, and optional OIDC deploy-time locality check).
+## Documentation
+* **[docs/DECISION_LOG.md](docs/DECISION_LOG.md)** — Full Architecture Decision Log (ADR-001 through ADR-012, including ADR-006 on individual progress files prioritizing execution speed over dashboard precision).
+* **[docs/BUILD_AND_TEST.md](docs/BUILD_AND_TEST.md)** — Complete build, runtime, local vs. GitHub Actions 5-tier testing pyramid, and `overall_progress.json` instructions.
+* **[AWS_UK_IRELAND_MODELS.md](AWS_UK_IRELAND_MODELS.md)** — Verified single-region `ON_DEMAND` models (`eu-west-2` vs `eu-west-1`), SageMaker/vLLM in-VPC setup, PrivateLink VPC endpoints, and IAM/SCP policies.
+* **[SECURE_DOCKER_BUILD_GUIDE.md](SECURE_DOCKER_BUILD_GUIDE.md)** — Dev vs. hardened production container build learning guide (`uv.lock`, non-root, `--read-only`, `--cap-drop=ALL`, OIDC, Trivy/Hadolint).
+* **[step_functions/remediation_workflow.asl.json](step_functions/remediation_workflow.asl.json)** — Option 2 Step Functions Distributed Map (`EXPRESS`, `ItemBatcher: 50`, conditional OCR branch) targeting ≤ 10 min for 80k docs.
+* **[.github/workflows/ci-deploy-test.yml](.github/workflows/ci-deploy-test.yml)** — GitHub Actions CI running all 5 test tiers (host `uv` + air-gapped container), Hadolint, Trivy, and optional OIDC deploy verification on every push/PR.

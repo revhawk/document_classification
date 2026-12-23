@@ -49,7 +49,7 @@ if [ "${AUTO_APPROVE}" != "true" ]; then
   fi
 fi
 
-init_run_log "teardown" "${FULL_PREFIX:-lab-doc-classifier}"
+init_run_log "teardown" "${FULL_PREFIX:-lab-document-classification}"
 
 teardown_aws_services
 teardown_resource_group

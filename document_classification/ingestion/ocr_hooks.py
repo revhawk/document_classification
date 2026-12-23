@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional, Protocol
 
-from locality import (
+from document_classification.core.locality import (
     DataLocalityError,
     validate_aws_region,
     validate_runtime_region_alignment,

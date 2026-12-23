@@ -61,7 +61,7 @@ if [[ ! "${STAGE}" =~ ^[a-zA-Z0-9_-]+$ ]]; then
   exit 1
 fi
 
-prompt_var APP_NAME "Enter project name for tagging & Resource Group" "doc-classifier"
+prompt_var APP_NAME "Enter project name for tagging & Resource Group" "document-classification"
 validate_slug "${APP_NAME}" "APP_NAME"
 
 prompt_var PREFIX "Enter resource prefix" "lab"
@@ -169,7 +169,7 @@ list_resource_group_members "${RESOURCE_GROUP_NAME}" "${AWS_REGION}"
 if [ "${RUN_LOCALITY_VERIFY}" = "true" ]; then
   echo ""
   echo "=== 6. Running £0.00 Live Single-Region Model Locality Verification ==="
-  "${SCRIPT_DIR}/build.sh" verify-aws || echo "Warning: Container verify-aws skipped/failed; build the image first with './build.sh build'."
+  "${SCRIPT_DIR}/run.sh" verify-aws || echo "Warning: Container verify-aws skipped/failed; build the image first with './build.sh image'."
 fi
 
 echo ""
@@ -185,5 +185,5 @@ if [ "${ENABLE_GITHUB_OIDC_ROLE}" = "true" ]; then
   echo "  AWS_PINNED_REGION   = ${AWS_REGION}"
 fi
 echo ""
-echo "Run './build.sh discover-aws' anytime to view all tagged services together."
+echo "Run './run.sh discover-aws' anytime to view all tagged services together."
 echo "Run './teardown.sh' when finished to delete every provisioned AWS resource."

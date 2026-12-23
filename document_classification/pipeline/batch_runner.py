@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
-from classifier_chain import (
+from document_classification.classification.classifier_chain import (
     ClassifierBackend,
     ClassifierState,
     StateStore,
@@ -32,9 +32,9 @@ from classifier_chain import (
     load_catalog,
     resolve_pinned_region,
 )
-from extractor import SUPPORTED_EXTENSIONS, compute_sha256, extract_document_signature
-from locality import verify_bedrock_model_in_region
-from ocr_hooks import OCRHook, StubOCRHook, build_ocr_hook
+from document_classification.ingestion.extractor import SUPPORTED_EXTENSIONS, compute_sha256, extract_document_signature
+from document_classification.core.locality import verify_bedrock_model_in_region
+from document_classification.ingestion.ocr_hooks import OCRHook, StubOCRHook, build_ocr_hook
 
 # Control characters illegal in XML 1.0 / OpenPyXL Excel cells
 _ILLEGAL_EXCEL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")

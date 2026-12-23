@@ -33,8 +33,15 @@ import yaml
 from langgraph.graph import END, StateGraph
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
-from extractor import compute_sha256, extract_document_signature
-from locality import (
+from document_classification.ingestion.entity_extractor import (
+    combine_weighted_confidence,
+    compute_entity_match_score,
+    extract_deterministic_entities,
+    flatten_leaf_taxonomy,
+    merge_entities,
+)
+from document_classification.ingestion.extractor import compute_sha256, extract_document_signature
+from document_classification.core.locality import (
     DataLocalityError,
     enforce_no_external_tracing,
     validate_aws_region,
@@ -43,7 +50,7 @@ from locality import (
     validate_vpc_endpoint_url,
     verify_bedrock_model_in_region,
 )
-from ocr_hooks import OCRHook, build_ocr_hook
+from document_classification.ingestion.ocr_hooks import OCRHook, build_ocr_hook
 
 
 # ==============================================================================
@@ -108,6 +115,10 @@ class ClassificationDecision:
     in_scope: float = 1.0
     reasoning: str = ""
     model_used: str = ""
+    extracted_entities: Dict[str, str] = field(default_factory=dict)
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
 
 
 class ClassifierBackend(Protocol):
@@ -204,6 +215,7 @@ class AWSBedrockClassifier:
         model_id: str = "mistral.ministral-3-8b-instruct",
         allowed_regions: Optional[List[str]] = None,
         max_tokens: int = 512,
+        enable_prompt_caching: bool = True,
         client: Any = None,
     ) -> None:
         self.allowed_regions = tuple(allowed_regions) if allowed_regions is not None else None
@@ -214,6 +226,7 @@ class AWSBedrockClassifier:
             allowed_regions=self.allowed_regions,
         )
         self.max_tokens = max_tokens
+        self.enable_prompt_caching = enable_prompt_caching
         if client is not None:
             meta = getattr(client, "meta", None)
             client_region = getattr(meta, "region_name", None)
@@ -238,17 +251,21 @@ class AWSBedrockClassifier:
             self._client = boto3.client(
                 "bedrock-runtime",
                 region_name=self.region,
-                config=Config(retries={"max_attempts": 4, "mode": "adaptive"}),
+                config=Config(
+                    max_pool_connections=32,
+                    retries={"max_attempts": 4, "mode": "adaptive"},
+                ),
             )
         return self._client
 
     def _invoke_sync(
         self,
-        prompt: str,
+        static_instructions: str,
+        document_evidence: str,
         criteria_keys: List[str],
         evaluate_readability: bool,
         evaluate_in_scope: bool,
-    ) -> Dict[str, Any]:
+    ) -> tuple[Dict[str, Any], Dict[str, int]]:
         prob_properties = {k: {"type": "number", "minimum": 0.0, "maximum": 1.0} for k in criteria_keys}
         properties: Dict[str, Any] = {
             "selected_choice": {"type": "string", "enum": criteria_keys},
@@ -257,6 +274,11 @@ class AWSBedrockClassifier:
                 "type": "object",
                 "properties": prob_properties,
                 "required": criteria_keys,
+            },
+            "extracted_entities": {
+                "type": "object",
+                "description": "Key document fields (e.g., invoice_number, total_amount, document_date, governing_law, counterparty).",
+                "additionalProperties": {"type": "string"},
             },
             "reasoning": {"type": "string"},
         }
@@ -273,7 +295,7 @@ class AWSBedrockClassifier:
                 {
                     "toolSpec": {
                         "name": "submit_classification",
-                        "description": "Submit structured document classification and calibrated probabilities.",
+                        "description": "Submit structured document classification, probabilities, and extracted entities.",
                         "inputSchema": {
                             "json": {
                                 "type": "object",
@@ -287,26 +309,50 @@ class AWSBedrockClassifier:
             "toolChoice": {"tool": {"name": "submit_classification"}},
         }
 
-        client = self._get_client()
-        response = client.converse(
-            modelId=self.model_id,
-            system=[
-                {
-                    "text": (
-                        "You are a deterministic enterprise document classification engine. "
-                        "Always respond strictly via the submit_classification tool."
-                    )
-                }
-            ],
-            messages=[{"role": "user", "content": [{"text": prompt}]}],
-            inferenceConfig={"temperature": 0.0, "maxTokens": self.max_tokens},
-            toolConfig=tool_config,
-        )
+        system_blocks: List[Dict[str, Any]] = [
+            {
+                "text": (
+                    "You are a deterministic enterprise document classification & entity extraction engine. "
+                    "Always respond strictly via the submit_classification tool.\n\n"
+                    f"{static_instructions}"
+                )
+            }
+        ]
+        if self.enable_prompt_caching:
+            system_blocks.append({"cachePoint": {"type": "default"}})
 
+        client = self._get_client()
+        try:
+            response = client.converse(
+                modelId=self.model_id,
+                system=system_blocks,
+                messages=[{"role": "user", "content": [{"text": f"Document Evidence:\n{document_evidence}"}]}],
+                inferenceConfig={"temperature": 0.0, "maxTokens": self.max_tokens},
+                toolConfig=tool_config,
+            )
+        except Exception as exc:
+            # Graceful fallback if a specific regional model does not support cachePoint yet
+            if self.enable_prompt_caching and "cache" in str(exc).lower():
+                response = client.converse(
+                    modelId=self.model_id,
+                    system=[system_blocks[0]],
+                    messages=[{"role": "user", "content": [{"text": f"Document Evidence:\n{document_evidence}"}]}],
+                    inferenceConfig={"temperature": 0.0, "maxTokens": self.max_tokens},
+                    toolConfig=tool_config,
+                )
+            else:
+                raise
+
+        usage_raw = response.get("usage", {})
+        usage = {
+            "input_tokens": int(usage_raw.get("inputTokens", 0)),
+            "output_tokens": int(usage_raw.get("outputTokens", 0)),
+            "cache_read_tokens": int(usage_raw.get("cacheReadInputTokens", 0)),
+        }
         content_blocks = response.get("output", {}).get("message", {}).get("content", [])
         for block in content_blocks:
             if "toolUse" in block and block["toolUse"].get("name") == "submit_classification":
-                return dict(block["toolUse"].get("input", {}))
+                return dict(block["toolUse"].get("input", {})), usage
         raise RuntimeError(f"Bedrock did not return submit_classification tool output: {response}")
 
     @retry(
@@ -325,17 +371,28 @@ class AWSBedrockClassifier:
         evaluate_in_scope: bool = False,
     ) -> ClassificationDecision:
         keys = list(criteria.keys())
-        prompt = _build_classification_prompt(
-            document_state, instructions, criteria, evaluate_readability, evaluate_in_scope
-        )
-        payload = await asyncio.to_thread(
-            self._invoke_sync, prompt, keys, evaluate_readability, evaluate_in_scope
+        static_instructions = _build_classification_prompt(
+            "", instructions, criteria, evaluate_readability, evaluate_in_scope
+        ).replace("Document Evidence:\n", "").strip()
+        payload, usage = await asyncio.to_thread(
+            self._invoke_sync,
+            static_instructions,
+            document_state,
+            keys,
+            evaluate_readability,
+            evaluate_in_scope,
         )
         probs, choice, conf, runner_up, margin = _normalize_probabilities(
             payload.get("probabilities", {}),
             keys,
             str(payload.get("selected_choice", "")),
             float(payload.get("confidence", 0.0)),
+        )
+        raw_entities = payload.get("extracted_entities")
+        entities = (
+            {str(k): str(v) for k, v in raw_entities.items() if v is not None}
+            if isinstance(raw_entities, dict)
+            else {}
         )
         return ClassificationDecision(
             selected_choice=choice,
@@ -347,6 +404,80 @@ class AWSBedrockClassifier:
             in_scope=float(payload.get("in_scope", 1.0)),
             reasoning=str(payload.get("reasoning", "")),
             model_used=f"bedrock:{self.region}:{self.model_id}",
+            extracted_entities=entities,
+            input_tokens=usage["input_tokens"],
+            output_tokens=usage["output_tokens"],
+            cache_read_tokens=usage["cache_read_tokens"],
+        )
+
+
+class MockClassifier:
+    """£0.00 deterministic offline & AWS infrastructure-benchmark classifier.
+
+    Scores candidate categories via lexical overlap against `criteria` descriptions
+    plus readability/OOD heuristics so you can benchmark the entire AWS Step Functions
+    + Lambda + S3 Sidecar + DynamoDB + Web HITL pipeline for £0.00 Bedrock spend.
+    """
+
+    def __init__(self, region: str = "eu-west-2") -> None:
+        self.region = validate_aws_region(region)
+
+    async def classify(
+        self,
+        *,
+        document_state: str,
+        instructions: str,
+        criteria: Dict[str, str],
+        evaluate_readability: bool = False,
+        evaluate_in_scope: bool = False,
+    ) -> ClassificationDecision:
+        doc_lower = document_state.lower()
+        doc_tokens = set(re.findall(r"[a-z0-9]{3,}", doc_lower))
+
+        # Detect obvious gibberish / low-alpha ratio
+        alpha_chars = sum(1 for c in document_state if c.isalpha())
+        alpha_ratio = alpha_chars / max(1, len(document_state))
+        is_readable = 0.20 if (alpha_ratio < 0.35 or "garbled mojibake" in doc_lower) else 0.98
+
+        scores: Dict[str, float] = {}
+        for key, desc in criteria.items():
+            key_tokens = set(re.findall(r"[a-z0-9]{3,}", f"{key.replace('_', ' ')} {desc}".lower()))
+            overlap = doc_tokens & key_tokens
+            # Boost exact leaf-name phrase hits
+            leaf = key.split("/")[-1].replace("_", " ").lower()
+            bonus = 4.0 if leaf in doc_lower else 0.0
+            scores[key] = float(len(overlap)) + bonus
+
+        ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+        top_key, top_raw = ranked[0]
+        second_raw = ranked[1][1] if len(ranked) > 1 else 0.0
+
+        if top_raw < 2.0:
+            in_scope = 0.25
+            raw_probs = {k: 1.0 / len(criteria) for k in criteria}
+        else:
+            in_scope = 0.96
+            # Sharpened softmax over overlap scores for realistic calibrated probabilities
+            exps = {k: math.exp(min(15.0, v * 0.55)) for k, v in scores.items()}
+            total = sum(exps.values()) or 1.0
+            raw_probs = {k: v / total for k, v in exps.items()}
+
+        probs, choice, conf, runner_up, margin = _normalize_probabilities(
+            raw_probs, list(criteria.keys()), top_key, raw_probs.get(top_key, 0.5)
+        )
+        return ClassificationDecision(
+            selected_choice=choice,
+            confidence=conf,
+            probabilities=probs,
+            runner_up=runner_up,
+            margin=margin,
+            is_readable=is_readable,
+            in_scope=in_scope,
+            reasoning=(
+                f"MockClassifier matched '{choice}' (score={top_raw:.1f}, runner_up={runner_up}:{second_raw:.1f})."
+            ),
+            model_used=f"mock:{self.region}:deterministic",
+            extracted_entities=extract_deterministic_entities(document_state),
         )
 
 
@@ -636,6 +767,9 @@ def build_classifier_backend(
         backend_override or os.getenv("CLASSIFIER_BACKEND") or loc.get("backend", "bedrock")
     ).lower()
 
+    if backend == "mock":
+        return MockClassifier(region=region)
+
     if backend == "bedrock":
         model_id = (
             model_id_override or os.getenv("BEDROCK_MODEL_ID") or loc.get("bedrock_model_id", "")
@@ -644,6 +778,7 @@ def build_classifier_backend(
             region=region,
             model_id=model_id,
             allowed_regions=allowed_regions,
+            enable_prompt_caching=bool(loc.get("enable_prompt_caching", True)),
         )
         if verify_model_locality:
             verify_bedrock_model_in_region(

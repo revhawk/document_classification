@@ -22,5 +22,6 @@ unclassified_documents_70k/
 incoming_pdfs/
 incoming_docs/
 sample_docs/
+mock_corpus/
 output/
 logs/

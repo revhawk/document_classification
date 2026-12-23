@@ -20,7 +20,7 @@ from typing import Dict, List, Tuple
 
 import pandas as pd
 
-from extractor import compute_sha256
+from document_classification.ingestion.extractor import compute_sha256
 
 AUDIT_COLUMNS = ["file_name", "source_path", "issue_type", "details"]
 
