@@ -72,7 +72,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
 
-      - name: Lint Containerfile & Containerfile.lambda with Hadolint
+      - name: Lint Containerfile with Hadolint
         uses: hadolint/hadolint-action@v3.5.0
         with:
           dockerfile: Containerfile
@@ -126,8 +126,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
 
-      - name: Set up Terraform
-        uses: hashicorp/setup-terraform@v3
+      - name: Set up Terraform (Node 24 native)
+        uses: hashicorp/setup-terraform@v4.0.1
         with:
           terraform_version: "1.10.5"
 
