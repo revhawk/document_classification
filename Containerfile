@@ -24,7 +24,8 @@ ENV PATH="/opt/venv/bin:${PATH}"
 
 COPY requirements.txt .
 RUN pip install --upgrade pip && \
-    pip install -r requirements.txt
+    pip install -r requirements.txt && \
+    rm -rf /opt/venv/lib/python*/site-packages/pip* /opt/venv/bin/pip*
 
 # --- Stage 2: Minimal Non-Root Runtime ---
 FROM docker.io/library/python:3.12-slim AS runtime
@@ -39,9 +40,14 @@ ENV PATH="/opt/venv/bin:${PATH}" \
     LANGCHAIN_TRACING_V2=false
 
 # Install ONLY runtime shared libraries (libmagic1 for MIME detection + CA certs)
+# and strip unused pip/ensurepip from runtime stage (shrinks attack surface & removes
+# pip's vendored setuptools@70.3.0 / CVE-2025-47273).
 RUN apt-get update && \
     apt-get install -y --no-install-recommends libmagic1 ca-certificates && \
-    rm -rf /var/lib/apt/lists/* && \
+    rm -rf /var/lib/apt/lists/* \
+           /usr/local/lib/python3.12/site-packages/pip* \
+           /usr/local/lib/python3.12/ensurepip \
+           /usr/local/bin/pip* && \
     groupadd --gid 10001 appgroup && \
     useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash appuser
 
