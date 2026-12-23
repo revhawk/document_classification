@@ -478,7 +478,12 @@ def main() -> None:
         return
 
     if args.preflight_only:
-        run_preflight_scan(args.input_dir, catalog_path=args.catalog)
+        preflight_csv = (
+            args.output_csv
+            if args.output_csv != "remediation_manifest.csv"
+            else "preflight_scan_report.csv"
+        )
+        run_preflight_scan(args.input_dir, catalog_path=args.catalog, output_csv=preflight_csv)
         return
 
     asyncio.run(

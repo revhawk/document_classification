@@ -11,6 +11,7 @@ venv/
 # Secrets & local environment overrides
 .env
 .env.*
+config.env
 *.pem
 *.key
 .aws/
