@@ -21,12 +21,12 @@ import pandas as pd
 import pytest
 
 from document_classification.classification.classifier_chain import load_catalog
-from document_classification.validation.holdout import evaluate_against_holdout, run_option2_local_pipeline
-from document_classification.validation.mock_dataset import generate_mock_corpus
 from document_classification.hitl.app import create_hitl_server
 from document_classification.pipeline.pipeline_ops import run_triage_extract_batch
 from document_classification.storage.ledger import SQLiteLedgerStore
 from document_classification.storage.sidecar import LocalSidecarStore
+from document_classification.validation.holdout import evaluate_against_holdout, run_option2_local_pipeline
+from document_classification.validation.mock_dataset import generate_mock_corpus
 
 CATALOG_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "routing.catalog.yaml"))
 
@@ -97,6 +97,10 @@ async def test_e2e_full_option2_sidecar_hitl_progress_and_final_excel_journey(tm
 
         q = json.loads(urlopen(f"{base}/api/queue?limit=100").read().decode("utf-8"))
         assert q["count"] >= 1
+        assert q["total_matched"] >= q["count"]
+        # Verify search & pagination query parameters work cleanly
+        q_page = json.loads(urlopen(f"{base}/api/queue?limit=1&offset=0&action=REVIEW_AMBIGUOUS").read().decode("utf-8"))
+        assert q_page["limit"] == 1 and q_page["offset"] == 0
         first_item = q["items"][0]
         fid = first_item["file_id"]
 

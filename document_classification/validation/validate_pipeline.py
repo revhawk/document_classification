@@ -16,7 +16,7 @@ import html
 import math
 import os
 import sqlite3
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -245,7 +245,7 @@ def generate_dashboard(
     )
     manual_rows_html = (
         "".join(
-            f"<tr><td>{html.escape(r['category'])}</td><td>{r['b1']}</td><td>{r['b2']}</td>"
+            f"<tr><td>{html.escape(str(r['category']))}</td><td>{r['b1']}</td><td>{r['b2']}</td>"
             f"<td>{r['b3']}</td><td>{r['b4']}</td><td><strong>{r['total']}</strong></td></tr>"
             for r in manual_summary
         )

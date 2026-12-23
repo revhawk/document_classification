@@ -32,8 +32,8 @@ from document_classification.classification.classifier_chain import (
     load_catalog,
     resolve_pinned_region,
 )
-from document_classification.ingestion.extractor import SUPPORTED_EXTENSIONS, compute_sha256, extract_document_signature
 from document_classification.core.locality import verify_bedrock_model_in_region
+from document_classification.ingestion.extractor import SUPPORTED_EXTENSIONS, compute_sha256, extract_document_signature
 from document_classification.ingestion.ocr_hooks import OCRHook, StubOCRHook, build_ocr_hook
 
 # Control characters illegal in XML 1.0 / OpenPyXL Excel cells

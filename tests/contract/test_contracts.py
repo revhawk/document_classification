@@ -7,9 +7,8 @@ from __future__ import annotations
 import json
 import os
 
-import pytest
-
 from document_classification.classification.classifier_chain import load_catalog
+from document_classification.core.locality import validate_aws_region, validate_bedrock_model_id
 from document_classification.ingestion.entity_extractor import flatten_leaf_taxonomy
 from document_classification.pipeline.handlers import hitl_api_handler
 from document_classification.storage.ledger import (
@@ -19,7 +18,6 @@ from document_classification.storage.ledger import (
     SQLiteLedgerStore,
     compute_overall_progress_snapshot,
 )
-from document_classification.core.locality import validate_aws_region, validate_bedrock_model_id
 from document_classification.storage.sidecar import SIDECAR_SCHEMA_VERSION, new_sidecar
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))

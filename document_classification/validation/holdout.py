@@ -15,10 +15,16 @@ import csv
 import json
 import os
 import time
-from collections import Counter, defaultdict
+from collections import Counter
 from typing import Any, Dict, List, Optional
 
-from document_classification.classification.classifier_chain import ClassifierBackend, build_classifier_backend, load_catalog
+from document_classification.classification.classifier_chain import (
+    ClassifierBackend,
+    build_classifier_backend,
+    load_catalog,
+)
+from document_classification.ingestion.ocr_hooks import OCRHook
+from document_classification.pipeline.batch_runner import discover_files
 from document_classification.pipeline.pipeline_ops import (
     run_classify_batch,
     run_export_excel,
@@ -27,8 +33,6 @@ from document_classification.pipeline.pipeline_ops import (
 )
 from document_classification.storage.ledger import LedgerStore, SQLiteLedgerStore
 from document_classification.storage.progress import LocalProgressEventStore, ProgressEventStore
-from document_classification.ingestion.ocr_hooks import OCRHook
-from document_classification.pipeline.batch_runner import discover_files
 from document_classification.storage.sidecar import LocalSidecarStore, SidecarStore
 
 

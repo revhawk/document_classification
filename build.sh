@@ -68,11 +68,20 @@ cmd_image() {
   echo "  ${ENGINE} images --filter label=project=${APP_NAME}"
 }
 
+cmd_lint() {
+  echo "=== Running Static Quality & Security Gates (ruff + mypy + bandit) inside air-gapped '${IMAGE_NAME}' (£0.00) ==="
+  "${ENGINE}" run "${AIRGAPPED_FLAGS[@]}" "${IMAGE_NAME}" \
+    bash -c "ruff check --cache-dir /tmp/.ruff document_classification lambdas tests && \
+             mypy --cache-dir /tmp/.mypy document_classification lambdas && \
+             bandit -c pyproject.toml -r document_classification lambdas -ll -q"
+}
+
 cmd_pytest_tier() {
   local label="$1"
   shift
   echo "=== Running ${label} inside air-gapped '${IMAGE_NAME}' (£0.00) ==="
-  "${ENGINE}" run "${AIRGAPPED_FLAGS[@]}" "${IMAGE_NAME}" pytest -v "$@"
+  "${ENGINE}" run "${AIRGAPPED_FLAGS[@]}" -e COVERAGE_FILE=/tmp/.coverage "${IMAGE_NAME}" \
+    pytest -v --cov=document_classification --cov-report=term "$@"
 }
 
 cmd_mutation() {
@@ -120,10 +129,12 @@ cmd_tf_validate() {
 cmd_all() {
   cmd_image "$@"
   cmd_scan
-  cmd_pytest_tier "Full Pytest Suite (Unit + Contract + Integration + E2E)"
+  cmd_lint
+  cmd_pytest_tier "Full Pytest Suite (Unit + Contract + Integration + E2E)" --cov-fail-under=70
   cmd_mutation
+  cmd_tf_validate
   echo ""
-  echo "=== All Build, Security Scan & 5-Tier Test Gates PASSED! ==="
+  echo "=== All Build, Static Security, Terraform IaC & 5-Tier Test Gates PASSED! ==="
 }
 
 usage() {
@@ -137,6 +148,7 @@ shift || true
 
 case "${SUBCMD}" in
   image|build) cmd_image "$@" ;;
+  lint)        cmd_lint ;;
   unit)        cmd_pytest_tier "Unit Tests" tests/unit ;;
   contract)    cmd_pytest_tier "Contract Tests" tests/contract ;;
   integration) cmd_pytest_tier "Integration Tests" tests/integration ;;

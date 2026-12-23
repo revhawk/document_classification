@@ -15,9 +15,15 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import tempfile
 from typing import Any, Dict
 
-from document_classification.classification.classifier_chain import build_classifier_backend, load_catalog, resolve_pinned_region, resolve_target_path
+from document_classification.classification.classifier_chain import (
+    build_classifier_backend,
+    load_catalog,
+    resolve_pinned_region,
+    resolve_target_path,
+)
 from document_classification.pipeline.pipeline_ops import (
     run_classify_batch,
     run_export_excel,
@@ -61,14 +67,15 @@ def _build_runtime_deps():
         progress_store = S3ProgressEventStore(work_bucket, s3_client=s3_client)
     else:
         s3_client = None
-        local_work = os.getenv("LOCAL_WORK_DIR", "/tmp/work")
+        local_work = os.getenv("LOCAL_WORK_DIR", os.path.join(tempfile.gettempdir(), "work"))
         sidecar_store = LocalSidecarStore(local_work)
         progress_store = LocalProgressEventStore(local_work)
 
     if ddb_table:
         ledger_store = DynamoDBLedgerStore(ddb_table, region=region, allowed_regions=allowed)
     else:
-        ledger_store = SQLiteLedgerStore(os.getenv("LOCAL_DB_PATH", "/tmp/work/doc_ledger.db"))
+        default_db = os.path.join(tempfile.gettempdir(), "work", "doc_ledger.db")
+        ledger_store = SQLiteLedgerStore(os.getenv("LOCAL_DB_PATH", default_db))
 
     return catalog, region, s3_client, sidecar_store, ledger_store, progress_store
 
@@ -144,7 +151,7 @@ def export_excel_handler(event: Dict[str, Any], context: Any = None) -> Dict[str
         or "default-run"
     )
     work_bucket = os.getenv("WORK_S3_BUCKET") or None
-    out_dir = "/tmp/exports"
+    out_dir = os.path.join(tempfile.gettempdir(), "exports")
     os.makedirs(out_dir, exist_ok=True)
     return run_export_excel(
         run_id=run_id,
@@ -194,11 +201,35 @@ def hitl_api_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, An
         return _resp(200, ledger_store.get_run_progress(run_id))
 
     if method == "GET" and path.endswith("/api/queue"):
-        limit = int(params.get("limit", 100))
-        items = ledger_store.query_by_action_codes(
-            ["REVIEW_AMBIGUOUS", "NEW_CATEGORY_CANDIDATE"], limit=limit
+        limit = max(1, min(1000, int(params.get("limit", 100))))
+        offset = max(0, int(params.get("offset", 0)))
+        search_q = str(params.get("q") or "").strip().lower()
+        action_filter = str(params.get("action") or "").strip()
+        codes = (
+            [action_filter]
+            if action_filter in ("REVIEW_AMBIGUOUS", "NEW_CATEGORY_CANDIDATE")
+            else ["REVIEW_AMBIGUOUS", "NEW_CATEGORY_CANDIDATE"]
         )
-        return _resp(200, {"count": len(items), "items": items})
+        all_items = ledger_store.query_by_action_codes(codes, limit=max(5000, offset + limit))
+        if search_q:
+            all_items = [
+                it
+                for it in all_items
+                if search_q in str(it.get("file_name") or "").lower()
+                or search_q in str(it.get("assigned_category") or "").lower()
+                or search_q in str(it.get("source_path") or "").lower()
+            ]
+        page_items = all_items[offset : offset + limit]
+        return _resp(
+            200,
+            {
+                "count": len(page_items),
+                "total_matched": len(all_items),
+                "offset": offset,
+                "limit": limit,
+                "items": page_items,
+            },
+        )
 
     if method == "GET" and "/api/sidecar/" in path:
         file_id = path.rsplit("/api/sidecar/", 1)[-1].strip("/")

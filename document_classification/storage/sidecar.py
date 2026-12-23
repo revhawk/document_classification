@@ -209,7 +209,7 @@ class LocalSidecarStore:
         if not os.path.exists(root):
             return []
         ids: List[str] = []
-        for dirpath, _dirs, files in os.walk(root):
+        for _dirpath, _dirs, files in os.walk(root):
             for fname in sorted(files):
                 if fname.endswith(".json.gz"):
                     ids.append(fname[:-8])

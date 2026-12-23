@@ -22,11 +22,11 @@ import os
 import zipfile
 from typing import Dict, List, Tuple
 
-import fitz  # PyMuPDF
+import pymupdf
 
 
 def _write_pdf(path: str, title: str, body: str) -> None:
-    doc = fitz.open()
+    doc = pymupdf.open()
     page = doc.new_page()
     page.insert_text((50, 55), title, fontsize=16)
     y = 90
@@ -42,12 +42,12 @@ def _write_pdf(path: str, title: str, body: str) -> None:
 
 
 def _write_scanned_pdf(path: str) -> None:
-    pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 220, 110), 0)
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 220, 110), 0)
     pix.clear_with(235)
     img_bytes = pix.tobytes("png")
-    doc = fitz.open()
+    doc = pymupdf.open()
     page = doc.new_page()
-    page.insert_image(fitz.Rect(20, 20, 240, 130), stream=img_bytes)
+    page.insert_image(pymupdf.Rect(20, 20, 240, 130), stream=img_bytes)
     doc.save(path)
     doc.close()
 

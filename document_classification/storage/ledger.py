@@ -28,6 +28,16 @@ from document_classification.storage.progress import (
 )
 from document_classification.storage.sidecar import utc_now_iso
 
+__all__ = [
+    "PROGRESS_FIELDS",
+    "PROGRESS_SCHEMA_VERSION",
+    "compute_overall_progress_snapshot",
+    "write_overall_progress_file",
+    "LedgerStore",
+    "SQLiteLedgerStore",
+    "DynamoDBLedgerStore",
+]
+
 
 def _to_ddb_value(val: Any) -> Any:
     if isinstance(val, float):
@@ -282,6 +292,7 @@ class SQLiteLedgerStore:
             return []
         placeholders = ",".join("?" for _ in action_codes)
         with self._connect() as conn:
+            # placeholders contains only '?' literals; values are parameterized bindings
             rows = conn.execute(
                 f"""
                 SELECT * FROM doc_ledger
@@ -291,7 +302,7 @@ class SQLiteLedgerStore:
                     COALESCE(margin, 1.0) ASC,
                     weighted_confidence ASC
                 LIMIT ?
-                """,
+                """,  # nosec B608
                 (*action_codes, limit),
             ).fetchall()
             return [self._row_to_dict(r) for r in rows]
@@ -382,8 +393,9 @@ class SQLiteLedgerStore:
                 "INSERT OR IGNORE INTO run_progress (run_id, status, started_at, updated_at) VALUES (?, 'RUNNING', ?, ?)",
                 (run_id, now, now),
             )
+            # set_clauses column names are validated strictly against PROGRESS_FIELDS allowlist
             conn.execute(
-                f"UPDATE run_progress SET {set_clauses}, updated_at = ? WHERE run_id = ?",
+                f"UPDATE run_progress SET {set_clauses}, updated_at = ? WHERE run_id = ?",  # nosec B608
                 (*valid.values(), now, run_id),
             )
             conn.commit()
@@ -514,7 +526,7 @@ class DynamoDBLedgerStore:
         results.sort(
             key=lambda r: (
                 0 if r.get("hitl_status") == "PENDING" else 1,
-                float(r.get("margin") if r.get("margin") is not None else 1.0),
+                float(1.0 if r.get("margin") is None else r["margin"]),
                 float(r.get("weighted_confidence") or 0.0),
             )
         )

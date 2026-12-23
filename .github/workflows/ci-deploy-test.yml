@@ -54,12 +54,16 @@ jobs:
           sudo apt-get install -y --no-install-recommends libmagic1
           uv sync --frozen --no-install-project
 
-      - name: Run 4-tier pytest suite (Unit, Contract, Integration, E2E)
+      - name: Run static quality & Python SAST gates (ruff, mypy, bandit)
         run: |
-          uv run pytest -v tests/unit
-          uv run pytest -v tests/contract
-          uv run pytest -v tests/integration
-          uv run pytest -v tests/e2e
+          uv run ruff check document_classification lambdas tests
+          uv run mypy document_classification lambdas
+          uv run bandit -c pyproject.toml -r document_classification lambdas -ll -q
+
+      - name: Run 4-tier pytest suite with coverage gate (Unit, Contract, Integration, E2E)
+        run: |
+          uv run pytest -v tests/unit tests/contract tests/integration tests/e2e \
+            --cov=document_classification --cov-report=term --cov-fail-under=70
 
       - name: Run security & guardrail mutation tests
         run: uv run python tests/mutation_test.py

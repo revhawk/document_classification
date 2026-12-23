@@ -26,7 +26,7 @@ import argparse
 import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional
+from typing import Any, List, Optional
 from urllib.parse import parse_qs, urlparse
 
 from document_classification.classification.classifier_chain import load_catalog, resolve_target_path
@@ -146,11 +146,24 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   <section class="panel">
     <h2>
       <span>HITL Review Queue (Ambiguous &amp; New Category Candidates — Lowest Margin First)</span>
-      <div style="display:flex;gap:8px;align-items:center;">
-        <input id="reviewer-name" value="ops_reviewer" placeholder="Reviewer ID" style="width:140px;" />
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <input id="queue-search" placeholder="Search filename or category..." oninput="resetAndLoadQueue()" style="width:200px;" />
+        <select id="queue-action-filter" onchange="resetAndLoadQueue()">
+          <option value="">All Pending Actions</option>
+          <option value="REVIEW_AMBIGUOUS">REVIEW_AMBIGUOUS</option>
+          <option value="NEW_CATEGORY_CANDIDATE">NEW_CATEGORY_CANDIDATE</option>
+        </select>
+        <input id="reviewer-name" value="ops_reviewer" placeholder="Reviewer ID" style="width:130px;" />
         <button class="btn-amber" onclick="bulkApproveSelectedCategory()">Bulk-Approve Same Candidate</button>
       </div>
     </h2>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;font-size:12px;color:var(--muted);">
+      <span id="queue-page-info">Showing 0 items</span>
+      <div style="display:flex;gap:6px;">
+        <button class="btn-ghost" onclick="changeQueuePage(-1)">Prev Page</button>
+        <button class="btn-ghost" onclick="changeQueuePage(1)">Next Page</button>
+      </div>
+    </div>
     <div class="layout">
       <div class="queue-list" id="queue-list">Loading queue...</div>
       <div class="detail-box" id="detail-box">Select a document from the HITL queue to review.</div>
@@ -164,6 +177,9 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 let queueItems = [];
 let selectedIdx = 0;
 let leafRoutes = [];
+let queueOffset = 0;
+const queuePageSize = 50;
+let queueTotal = 0;
 
 function showToast(msg, isError=false) {
   const t = document.getElementById('toast');
@@ -215,17 +231,39 @@ async function pollProgress() {
   } catch (e) { console.error(e); }
 }
 
-async function loadMetaAndQueue() {
-  const mRes = await fetch('/api/taxonomy');
-  const meta = await mRes.json();
-  leafRoutes = meta.routes || [];
+function resetAndLoadQueue() {
+  queueOffset = 0;
+  selectedIdx = 0;
+  loadMetaAndQueue();
+}
 
-  const qRes = await fetch('/api/queue?limit=250');
+function changeQueuePage(delta) {
+  const next = queueOffset + delta * queuePageSize;
+  if (next < 0 || (delta > 0 && next >= queueTotal)) return;
+  queueOffset = next;
+  selectedIdx = 0;
+  loadMetaAndQueue();
+}
+
+async function loadMetaAndQueue() {
+  if (!leafRoutes.length) {
+    const mRes = await fetch('/api/taxonomy');
+    const meta = await mRes.json();
+    leafRoutes = meta.routes || [];
+  }
+  const qText = encodeURIComponent((document.getElementById('queue-search')?.value || '').trim());
+  const actionF = encodeURIComponent(document.getElementById('queue-action-filter')?.value || '');
+  const qRes = await fetch(`/api/queue?limit=${queuePageSize}&offset=${queueOffset}&q=${qText}&action=${actionF}`);
   const q = await qRes.json();
   queueItems = q.items || [];
+  queueTotal = q.total_matched != null ? q.total_matched : queueItems.length;
+  const startN = queueTotal > 0 ? queueOffset + 1 : 0;
+  const endN = Math.min(queueTotal, queueOffset + queueItems.length);
+  const infoEl = document.getElementById('queue-page-info');
+  if (infoEl) infoEl.textContent = `Showing ${startN}-${endN} of ${queueTotal} matched items`;
   renderQueue();
   if (queueItems.length > 0) selectItem(Math.min(selectedIdx, queueItems.length - 1));
-  else document.getElementById('detail-box').innerHTML = '<p style="color:#22c55e;">All HITL items reviewed! Click <strong>Export Final Approved Excel</strong> above.</p>';
+  else document.getElementById('detail-box').innerHTML = '<p style="color:#22c55e;">No matching pending HITL items. Click <strong>Export Final Approved Excel</strong> above when ready.</p>';
 }
 
 function renderQueue() {
@@ -419,8 +457,9 @@ def create_hitl_server(
                 self._send_json(200, {"routes": leaf_routes})
                 return
             if path == "/api/progress":
+                qs_run = qs.get("run_id")
                 run_id = (
-                    (qs.get("run_id") or [None])[0]
+                    (qs_run[0] if qs_run else None)
                     or progress.latest_run_id()
                     or ledger.get_latest_run_id()
                     or "default"
@@ -432,11 +471,35 @@ def create_hitl_server(
                     self._send_json(200, ledger.get_run_progress(run_id))
                 return
             if path == "/api/queue":
-                limit = int((qs.get("limit") or ["200"])[0])
-                items = ledger.query_by_action_codes(
-                    ["REVIEW_AMBIGUOUS", "NEW_CATEGORY_CANDIDATE"], limit=limit
+                limit = max(1, min(1000, int((qs.get("limit") or ["200"])[0])))
+                offset = max(0, int((qs.get("offset") or ["0"])[0]))
+                search_q = ((qs.get("q") or [""])[0]).strip().lower()
+                action_filter = ((qs.get("action") or [""])[0]).strip()
+                codes = (
+                    [action_filter]
+                    if action_filter in ("REVIEW_AMBIGUOUS", "NEW_CATEGORY_CANDIDATE")
+                    else ["REVIEW_AMBIGUOUS", "NEW_CATEGORY_CANDIDATE"]
                 )
-                self._send_json(200, {"count": len(items), "items": items})
+                all_items = ledger.query_by_action_codes(codes, limit=max(5000, offset + limit))
+                if search_q:
+                    all_items = [
+                        it
+                        for it in all_items
+                        if search_q in str(it.get("file_name") or "").lower()
+                        or search_q in str(it.get("assigned_category") or "").lower()
+                        or search_q in str(it.get("source_path") or "").lower()
+                    ]
+                page_items = all_items[offset : offset + limit]
+                self._send_json(
+                    200,
+                    {
+                        "count": len(page_items),
+                        "total_matched": len(all_items),
+                        "offset": offset,
+                        "limit": limit,
+                        "items": page_items,
+                    },
+                )
                 return
             if path.startswith("/api/sidecar/"):
                 fid = path[len("/api/sidecar/") :].strip("/")

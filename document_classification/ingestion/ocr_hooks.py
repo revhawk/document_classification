@@ -128,14 +128,14 @@ class AWSTextractOCRHook:
     def extract_text(self, file_path: str, max_pages: int = 5) -> OCRResult:
         """Render up to `max_pages` to PNG in memory and run single-region Textract."""
         try:
-            import fitz  # PyMuPDF
+            import pymupdf
 
             client = self._get_client()
             collected_lines: list[str] = []
             confidences: list[float] = []
             pages_done = 0
 
-            with fitz.open(file_path) as doc:
+            with pymupdf.open(file_path) as doc:
                 for page_idx in range(min(len(doc), max_pages)):
                     pix = doc[page_idx].get_pixmap(dpi=200)
                     img_bytes = pix.tobytes("png")

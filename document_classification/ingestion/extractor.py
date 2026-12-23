@@ -22,7 +22,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from typing import Any, Dict, Optional
 
-import fitz  # PyMuPDF
+import pymupdf
 from bs4 import BeautifulSoup
 
 from document_classification.ingestion.ocr_hooks import OCRHook, StubOCRHook
@@ -91,7 +91,7 @@ def _decode_bytes_with_fallback(raw: bytes) -> str:
     return raw.decode("utf-8", errors="ignore")
 
 
-def _extract_pdf_top_heading(page: fitz.Page) -> str:
+def _extract_pdf_top_heading(page: pymupdf.Page) -> str:
     """Merge contiguous spans at the largest font size on Page 1 into a full heading."""
     blocks = page.get_text("dict").get("blocks", [])
     max_size = 0.0
@@ -113,6 +113,15 @@ def _extract_pdf_top_heading(page: fitz.Page) -> str:
     # Include all spans within 0.5pt of the largest font size
     heading_parts = [txt for size, txt in spans_with_size if abs(size - max_size) <= 0.5]
     return " ".join(heading_parts).strip()
+
+
+def _safe_parse_xml(xml_bytes: bytes) -> ET.Element:
+    """Parse DOCX XML safely, rejecting DTD/ENTITY expansion attacks (XXE / Billion Laughs)."""
+    upper_head = xml_bytes[:2048].upper()
+    if b"<!DOCTYPE" in upper_head or b"<!ENTITY" in upper_head:
+        raise ValueError("Rejected XML containing DTD/ENTITY declaration.")
+    # DTD/ENTITY rejected above; Python 3.12 expat blocks external entities
+    return ET.fromstring(xml_bytes)  # nosec B314
 
 
 def _extract_docx(file_path: str, max_bytes: int) -> tuple[str, str, str]:
@@ -162,7 +171,7 @@ def _extract_docx(file_path: str, max_bytes: int) -> tuple[str, str, str]:
 
         meta_title = ""
         if "docProps/core.xml" in zf.namelist():
-            core_root = ET.fromstring(zf.read("docProps/core.xml"))
+            core_root = _safe_parse_xml(zf.read("docProps/core.xml"))
             for elem in core_root.iter():
                 if elem.tag.endswith("}title") and elem.text and elem.text.strip():
                     meta_title = elem.text.strip()
@@ -176,7 +185,7 @@ def _extract_docx(file_path: str, max_bytes: int) -> tuple[str, str, str]:
             or (name.startswith("word/header") and name.endswith(".xml"))
         ]
         for target in sorted(xml_targets):
-            root = ET.fromstring(zf.read(target))
+            root = _safe_parse_xml(zf.read(target))
             for para in root.findall(".//w:p", _DOCX_NS):
                 runs = [t.text for t in para.findall(".//w:t", _DOCX_NS) if t.text]
                 line = "".join(runs).strip()
@@ -284,7 +293,7 @@ def extract_document_signature(
                             mime_type=mime_type,
                         )
 
-            with fitz.open(file_path) as doc:
+            with pymupdf.open(file_path) as doc:
                 if doc.is_encrypted or getattr(doc, "needs_pass", False):
                     return _fail(
                         "encrypted",

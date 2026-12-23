@@ -8,9 +8,9 @@ import io
 import os
 import zipfile
 from decimal import Decimal
-from typing import Dict, List, Optional
+from typing import List, Optional
 
-import fitz  # PyMuPDF
+import pymupdf
 import pytest
 
 from document_classification.classification.classifier_chain import (
@@ -21,18 +21,18 @@ from document_classification.classification.classifier_chain import (
     build_classifier_backend,
     load_catalog,
 )
-from document_classification.ingestion.extractor import extract_document_signature
-from document_classification.storage.ledger import DynamoDBLedgerStore
 from document_classification.core.locality import DataLocalityError
+from document_classification.ingestion.extractor import extract_document_signature
 from document_classification.ingestion.ocr_hooks import OCRResult, StubOCRHook
 from document_classification.pipeline.batch_runner import discover_files, execute_batch_remediation, run_preflight_scan
+from document_classification.storage.ledger import DynamoDBLedgerStore
 from document_classification.validation.validate_pipeline import run_validation
 
 CATALOG_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "routing.catalog.yaml"))
 
 
 def make_text_pdf(path: str, text: str, title: str = "") -> None:
-    doc = fitz.open()
+    doc = pymupdf.open()
     page = doc.new_page()
     page.insert_text((50, 72), text, fontsize=12)
     if title:
@@ -42,20 +42,20 @@ def make_text_pdf(path: str, text: str, title: str = "") -> None:
 
 
 def make_scanned_image_pdf(path: str) -> None:
-    pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 200, 100), 0)
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 200, 100), 0)
     pix.clear_with(240)
-    doc = fitz.open()
+    doc = pymupdf.open()
     page = doc.new_page()
-    page.insert_image(fitz.Rect(20, 20, 220, 120), stream=pix.tobytes("png"))
+    page.insert_image(pymupdf.Rect(20, 20, 220, 120), stream=pix.tobytes("png"))
     doc.save(path)
     doc.close()
 
 
 def make_encrypted_pdf(path: str) -> None:
-    doc = fitz.open()
+    doc = pymupdf.open()
     page = doc.new_page()
     page.insert_text((50, 72), "Confidential financial audit report content for encryption test.")
-    doc.save(path, encryption=fitz.PDF_ENCRYPT_AES_256, owner_pw="owner123", user_pw="user123")
+    doc.save(path, encryption=pymupdf.PDF_ENCRYPT_AES_256, owner_pw="owner123", user_pw="user123")
     doc.close()
 
 

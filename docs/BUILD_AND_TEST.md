@@ -27,9 +27,15 @@ cp config.env.example config.env
 # Run security scans (Hadolint + base digest check + Trivy if installed)
 ./build.sh scan
 
-# Run individual test tiers (all £0.00, 100% air-gapped)
-./build.sh unit                  # Tier 1: Pure logic (locality, entities, sidecars, Cochran math)
-./build.sh contract              # Tier 2: Schemas (Step Functions ASL, Lambdas, Sidecar/Progress JSON, YAML catalog)
+# Run static quality & Python SAST gates (ruff + mypy + bandit)
+./build.sh lint
+
+# Validate Option 2 Terraform IaC (fmt + init -backend=false + validate — zero host install)
+./build.sh tf-validate
+
+# Run individual test tiers (all £0.00, 100% air-gapped, with pytest-cov reporting)
+./build.sh unit                  # Tier 1: Pure logic (locality, entities, sidecars, progress events, Cochran math)
+./build.sh contract              # Tier 2: Schemas (Step Functions ASL, Terraform IaC, Lambdas, Sidecar/Progress JSON, YAML catalog)
 ./build.sh integration           # Tier 3: Multi-format extraction, OCR hooks, LangGraph, Option 2 split ops, DDB/SQLite
 ./build.sh e2e                   # Tier 4: Full journey (Mock corpus -> Option 2 -> Sidecars -> Web HITL -> Final Excel -> Holdout Eval)
 ./build.sh mutation              # Tier 5: Security & guardrail mutation tests (must kill 100% of mutants)
@@ -37,7 +43,7 @@ cp config.env.example config.env
 # Or run all pytest tiers (1-4) at once:
 ./build.sh test
 
-# Or run the ENTIRE local CI gate (image + scan + tiers 1-4 + mutation):
+# Or run the ENTIRE local CI gate (image + scan + lint + tiers 1-4 w/ >=70% cov + mutation + tf-validate):
 ./build.sh all
 ```
 

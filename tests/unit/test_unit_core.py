@@ -14,14 +14,6 @@ from document_classification.classification.classifier_chain import (
     AWSSageMakerVLLMClassifier,
     load_catalog,
 )
-from document_classification.ingestion.entity_extractor import (
-    combine_weighted_confidence,
-    compute_entity_match_score,
-    extract_deterministic_entities,
-    flatten_leaf_taxonomy,
-)
-from document_classification.ingestion.extractor import compute_sha256
-from document_classification.storage.ledger import compute_overall_progress_snapshot, write_overall_progress_file
 from document_classification.core.locality import (
     DataLocalityError,
     enforce_no_external_tracing,
@@ -31,7 +23,15 @@ from document_classification.core.locality import (
     validate_vpc_endpoint_url,
     verify_bedrock_model_in_region,
 )
+from document_classification.ingestion.entity_extractor import (
+    combine_weighted_confidence,
+    compute_entity_match_score,
+    extract_deterministic_entities,
+    flatten_leaf_taxonomy,
+)
+from document_classification.ingestion.extractor import compute_sha256
 from document_classification.ingestion.ocr_hooks import AWSTextractOCRHook, build_ocr_hook
+from document_classification.storage.ledger import compute_overall_progress_snapshot, write_overall_progress_file
 from document_classification.storage.sidecar import (
     LocalSidecarStore,
     advance_sidecar_stage,
