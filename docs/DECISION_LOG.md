@@ -20,6 +20,7 @@ This log records every major architectural, security, performance, cost, and tes
 | **ADR-010** | Hardened Multi-Stage `uv` Container (`python:3.12-slim`, No `pip`, UID `10001`, Air-Gapped Tests) | Accepted | Fast Builds (5–15×), 0 HIGH/CRITICAL CVEs, Least Privilege |
 | **ADR-011** | Strict Script Separation: `build.sh` (Build/Scan/Test), `run.sh` (Runtime), `deploy.sh`/`teardown.sh` (AWS) | Accepted | Operational Clarity & Reproducibility |
 | **ADR-012** | Modular Python Package (`document_classification/`) + 5-Tier Testing Pyramid in GitHub Actions & Local | Accepted | Maintainability, Guardrail Assurance & CI/Local Parity |
+| **ADR-013** | Modular Terraform IaC for Option 2 (Personal AWS £0 Idle vs. Client VPC Air-Gapped PrivateLink + CMK) | Accepted | Reproducible Deployments & Client VPC Handoff |
 
 ---
 
@@ -103,3 +104,12 @@ This log records every major architectural, security, performance, cost, and tes
 - **Context:** Flat root scripts became harder to navigate as Option 2 Lambdas, sidecars, entity extraction, progress tracking, holdout evaluation, and HITL grew.
 - **Decision:** Organize all Python source code into a cohesive domain-driven package `document_classification/` (`core`, `ingestion`, `storage`, `classification`, `pipeline`, `validation`, `hitl`) with thin `lambdas/handlers.py` compatibility shims. Enforce a **5-tier test pyramid** (`tests/unit`, `tests/contract`, `tests/integration`, `tests/e2e`, `tests/mutation_test.py`) running automatically on every push/PR in [.github/workflows/ci-deploy-test.yml](file:///home/reg/Coding/document_classification/.github/workflows/ci-deploy-test.yml) (both host `uv` and air-gapped container) AND locally on demand via `./build.sh`.
 - **Consequences:** Clean module boundaries, high refactor confidence, and 100% automated guardrail enforcement on every commit.
+
+### ADR-013: Modular Terraform IaC for Option 2 (Personal Lab £0 Idle vs. Client VPC Hardened Mode)
+- **Context:** Manually clicking or scripting 5 Lambdas, Step Functions Distributed Map, DynamoDB + 2 GSIs, TLS-only S3 buckets, ECR, KMS CMKs, and PrivateLink VPC endpoints across personal lab and client VPC accounts is error-prone and hard to audit.
+- **Decision:** Mirror the `AWS_chatbot_experiment` modular Terraform structure under [infra/terraform/](file:///home/reg/Coding/document_classification/infra/terraform/README.md) (`modules/kms`, `modules/vpc_endpoints`, `modules/storage`, `modules/pipeline_compute`, `stacks/option2`) plus [Containerfile.lambda](file:///home/reg/Coding/document_classification/Containerfile.lambda):
+  - **Personal AWS Lab Mode (default):** `enable_vpc_isolation = false`, `enable_kms_cmk = false` → £0.00 idle cost (SSE-S3, `PAY_PER_REQUEST` DynamoDB, single ARM64 ECR image shared by all 5 Lambdas).
+  - **Client VPC Hardened Mode:** Flip `enable_vpc_isolation = true` & `enable_kms_cmk = true` → provisions a 2-AZ isolated VPC (zero IGW, zero NAT), S3/DynamoDB Gateway Endpoints, PrivateLink Interface Endpoints (Bedrock, Textract, Logs, STS, Step Functions, ECR), VPC Flow Logs, and a rotating Customer-Managed KMS Key.
+  - **Strict Locality Baked into IaC:** Variable validation blocks reject non-UK/Ireland regions and cross-region Bedrock profiles at `terraform plan` time; IAM roles include explicit `Deny` statements on foreign regions and `:inference-profile/*`; Step Functions renders [remediation_workflow.asl.json](file:///home/reg/Coding/document_classification/step_functions/remediation_workflow.asl.json) directly via `templatefile(...)` (zero drift).
+  - Validated automatically on every push/PR via `terraform fmt -check`, `terraform validate`, Trivy IaC config scanning, and contract tests — and locally via `./build.sh tf-validate`.
+- **Consequences:** One-stack reproducible Option 2 deployment across both £0-idle personal testing and air-gapped enterprise VPCs.

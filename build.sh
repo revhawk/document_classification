@@ -99,6 +99,24 @@ cmd_scan() {
   fi
 }
 
+cmd_tf_validate() {
+  echo "=== Validating Option 2 Terraform IaC (fmt + init -backend=false + validate) via ${ENGINE} (£0.00) ==="
+  local z=""
+  if [ "${ENGINE}" = "podman" ] && [ -d /sys/fs/selinux ]; then
+    z=":Z"
+  fi
+  "${ENGINE}" run --rm \
+    -v "${SCRIPT_DIR}:/workspace:ro${z}" \
+    --entrypoint sh \
+    docker.io/hashicorp/terraform:1.10 \
+    -c "terraform fmt -check -recursive /workspace/infra/terraform && \
+        cp -r /workspace/infra /tmp/infra && \
+        cp -r /workspace/step_functions /tmp/step_functions && \
+        cd /tmp/infra/terraform/stacks/option2 && \
+        terraform init -backend=false -input=false && \
+        terraform validate"
+}
+
 cmd_all() {
   cmd_image "$@"
   cmd_scan
@@ -126,6 +144,7 @@ case "${SUBCMD}" in
   test)        cmd_pytest_tier "Full Pytest Suite (Unit + Contract + Integration + E2E)" "$@" ;;
   mutation)    cmd_mutation ;;
   scan)        cmd_scan ;;
+  tf-validate) cmd_tf_validate ;;
   all)         cmd_all "$@" ;;
   *)           usage ;;
 esac

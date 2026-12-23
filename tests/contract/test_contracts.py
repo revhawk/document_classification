@@ -152,3 +152,43 @@ def test_contract_hitl_lambda_api_gateway_response(tmp_path, monkeypatch):
     body = json.loads(resp["body"])
     assert body["schema_version"] == PROGRESS_SCHEMA_VERSION
     assert "overall_pct" in body
+
+
+def test_contract_terraform_option2_locality_and_asl_wiring():
+    tf_vars = open(
+        os.path.join(ROOT_DIR, "infra", "terraform", "stacks", "option2", "variables.tf"),
+        "r",
+        encoding="utf-8",
+    ).read()
+    tf_compute = open(
+        os.path.join(ROOT_DIR, "infra", "terraform", "modules", "pipeline_compute", "main.tf"),
+        "r",
+        encoding="utf-8",
+    ).read()
+
+    # Strict single-region validation in Terraform variables
+    assert 'contains(["eu-west-2", "eu-west-1"], var.aws_region)' in tf_vars
+    assert '"eu."' in tf_vars and '"global."' in tf_vars
+
+    # Explicit IAM Deny on cross-region inference profiles and foreign regions
+    assert "DenyCrossRegionBedrockProfilesAndForeignRegions" in tf_compute
+    assert "DenyAllBedrockInferenceProfilesAndPromptRouters" in tf_compute
+    assert "arn:aws:bedrock:*:*:inference-profile/*" in tf_compute
+
+    # All 4 ASL placeholders & all 5 Lambda handler entrypoints wired 1:1
+    for placeholder in (
+        "TriageExtractLambdaArn",
+        "OcrLambdaArn",
+        "ClassifyLambdaArn",
+        "ExportExcelLambdaArn",
+    ):
+        assert placeholder in tf_compute
+    for handler in (
+        "lambdas.handlers.triage_extract_handler",
+        "lambdas.handlers.ocr_handler",
+        "lambdas.handlers.classify_handler",
+        "lambdas.handlers.export_excel_handler",
+        "lambdas.handlers.hitl_api_handler",
+    ):
+        assert handler in tf_compute
+

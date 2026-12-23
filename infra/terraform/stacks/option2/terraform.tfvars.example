@@ -1,0 +1,22 @@
+# ==============================================================================
+# Copy to terraform.tfvars (never committed to git)
+# Defaults below run in Personal AWS Lab Mode (£0.00 idle cost).
+# ==============================================================================
+
+aws_region       = "eu-west-2" # Strictly "eu-west-2" (London) or "eu-west-1" (Ireland)
+stage            = "dev"
+prefix           = "lab"
+app_name         = "document-classification"
+cost_centre      = "IT"
+resource_id      = "001"
+bedrock_model_id = "mistral.ministral-3-8b-instruct" # Native single-region ON_DEMAND
+
+# Step 1 (Bootstrap): leave empty to create S3, DynamoDB, ECR & Resource Group first.
+# Step 2 (Deploy Compute): set to "<ecr_repository_url>:v0.2.0" after pushing Containerfile.lambda.
+lambda_image_uri = ""
+
+# --- Personal AWS Lab (£0.00 idle) vs Hardened Client VPC ---
+enable_vpc_isolation = false # Set true in Client VPC for 2-AZ air-gapped PrivateLink VPC
+enable_kms_cmk       = false # Set true in Client VPC for Customer-Managed KMS encryption
+allow_force_destroy  = true  # Set false in prod!
+# existing_source_bucket_name = "client-existing-readonly-docs-bucket"

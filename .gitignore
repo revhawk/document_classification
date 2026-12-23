@@ -32,3 +32,13 @@ mock_corpus/
 output/
 logs/
 sbom*.json
+
+# Terraform local state, provider cache & secret variable overrides
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+override.tf
+override.tf.json

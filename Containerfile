@@ -57,6 +57,7 @@ COPY --chown=10001:10001 routing.catalog.yaml pytest.ini /work/
 COPY --chown=10001:10001 document_classification/ /work/document_classification/
 COPY --chown=10001:10001 lambdas/ /work/lambdas/
 COPY --chown=10001:10001 step_functions/ /work/step_functions/
+COPY --chown=10001:10001 infra/terraform/ /work/infra/terraform/
 COPY --chown=10001:10001 tests/ /work/tests/
 
 RUN mkdir -p /data/input /data/output && \

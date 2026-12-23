@@ -46,7 +46,8 @@ document_classification/
 ---
 
 ## Documentation
-* **[docs/DECISION_LOG.md](docs/DECISION_LOG.md)** — Full Architecture Decision Log (ADR-001 through ADR-012, including ADR-006 on individual progress files prioritizing execution speed over dashboard precision).
+* **[infra/terraform/README.md](infra/terraform/README.md)** — Modular Terraform IaC for Option 2 (5 ARM64 Lambdas, Step Functions Distributed Map, DynamoDB + GSIs, S3, ECR, optional 2-AZ air-gapped PrivateLink VPC & KMS CMK).
+* **[docs/DECISION_LOG.md](docs/DECISION_LOG.md)** — Full Architecture Decision Log (ADR-001 through ADR-013, including ADR-006 on individual progress files prioritizing execution speed over dashboard precision).
 * **[docs/BUILD_AND_TEST.md](docs/BUILD_AND_TEST.md)** — Complete build, runtime, local vs. GitHub Actions 5-tier testing pyramid, and `overall_progress.json` instructions.
 * **[AWS_UK_IRELAND_MODELS.md](AWS_UK_IRELAND_MODELS.md)** — Verified single-region `ON_DEMAND` models (`eu-west-2` vs `eu-west-1`), SageMaker/vLLM in-VPC setup, PrivateLink VPC endpoints, and IAM/SCP policies.
 * **[SECURE_DOCKER_BUILD_GUIDE.md](SECURE_DOCKER_BUILD_GUIDE.md)** — Dev vs. hardened production container build learning guide (`uv.lock`, non-root, `--read-only`, `--cap-drop=ALL`, OIDC, Trivy/Hadolint).

@@ -72,11 +72,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
 
-      - name: Lint Containerfile with Hadolint
+      - name: Lint Containerfile & Containerfile.lambda with Hadolint
         uses: hadolint/hadolint-action@v3.5.0
         with:
           dockerfile: Containerfile
           # DL3008/DL3013: dev Containerfile uses version ranges; see SECURE_DOCKER_BUILD_GUIDE.md for hash-locked prod builds
+          ignore: DL3008,DL3013
+          failure-threshold: error
+
+      - name: Lint Containerfile.lambda with Hadolint
+        uses: hadolint/hadolint-action@v3.5.0
+        with:
+          dockerfile: Containerfile.lambda
           ignore: DL3008,DL3013
           failure-threshold: error
 
@@ -112,10 +119,40 @@ jobs:
             --cap-drop=ALL --security-opt=no-new-privileges:true \
             doc-classifier:ci python tests/mutation_test.py
 
+  terraform-iac-validate-and-scan:
+    name: Terraform Option 2 IaC Validation & Security Scan (£0.00)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive infra/terraform
+
+      - name: Terraform Init (No Backend) & Validate Option 2 Stack
+        working-directory: infra/terraform/stacks/option2
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+
+      - name: Scan Terraform IaC for HIGH/CRITICAL Misconfigurations with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: "config"
+          scan-ref: "infra/terraform"
+          format: "table"
+          exit-code: "1"
+          severity: "CRITICAL,HIGH"
+
   deploy-aws-locality-verify:
     name: Deploy-Time AWS UK/Ireland Model Locality Check (£0.00)
     runs-on: ubuntu-latest
-    needs: container-security-and-build-test
+    needs: [container-security-and-build-test, terraform-iac-validate-and-scan]
     # Runs automatically on push to main (or manual dispatch) ONLY when AWS_DEPLOY_ROLE_ARN repo variable is set.
     # Uses GitHub OIDC -> short-lived STS credentials (zero long-lived AWS keys stored in GitHub).
     if: >-
