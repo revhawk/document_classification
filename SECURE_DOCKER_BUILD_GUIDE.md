@@ -112,7 +112,7 @@ Here is a direct security comparison starting from the fast lab pattern in `AWS_
 | :--- | :--- | :--- | :--- |
 | **1. Base image pinning** | `FROM docker.io/amazon/aws-cli:latest` (mutable tag) | `FROM docker.io/library/python:3.12-slim@sha256:<digest>` | Tag hijacking / silent upstream drift; ensures reproducible builds. |
 | **2. Multi-stage build** | Single stage; `yum` & download tools stay in final image | Builder stage builds `/opt/venv`; runtime copies ONLY `/opt/venv` + `libmagic1` | Shrinks CVE attack surface; removes compilers, `curl`, and package managers from runtime. |
-| **3. Dependency integrity** | `pip install -r requirements.txt` (version ranges) / unverified `curl` zip | `pip-compile --generate-hashes` → `pip install --require-hashes --no-deps -r requirements.lock` | Supply-chain tampering / dependency confusion / compromised PyPI wheel. |
+| **3. Dependency integrity** | `pip install -r requirements.txt` (version ranges) / unverified `curl` zip | **`uv.lock` + `uv sync --frozen`** (built into this repo's `Containerfile`, verifying SHA-256 hashes of every wheel with zero `pip`/`setuptools` in runtime) | Supply-chain tampering / dependency confusion / compromised PyPI wheel. |
 | **4. Build context hygiene** | Relies only on `.gitignore` | Strict `.containerignore` & `.dockerignore` excluding `.git`, `.env*`, `*.db`, `.aws`, docs | Prevents accidentally baking secrets, customer documents, or `.git` history into image layers. |
 | **5. Non-root user** | Runs as `root` (UID 0) | Dedicated `appuser` (`UID 10001`, `GID 10001`) | Limits blast radius of container escape or RCE inside the container. |
 | **6. Runtime kernel & FS lockdown** | Writable rootfs, default Linux capabilities | `--read-only`, `--tmpfs /tmp:noexec,nosuid,size=64m`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true` | Prevents attacker from dropping binaries, modifying Python code at runtime, or escalating privileges. |
@@ -134,12 +134,11 @@ podman inspect --format '{{index .RepoDigests 0}}' docker.io/library/python:3.12
 # Paste the returned `docker.io/library/python@sha256:...` into both FROM lines of Containerfile.
 ```
 
-### 2. Generate a Hash-Locked `requirements.lock`
+### 2. Refresh the Hash-Locked `uv.lock` After Updating Dependencies
 ```bash
-pip install pip-tools
-pip-compile --generate-hashes --output-file=requirements.lock requirements.txt
-# Then in your hardened Containerfile builder stage:
-#   pip install --require-hashes --no-deps -r requirements.lock
+# Edit pyproject.toml, then regenerate deterministic SHA-256 hashes:
+uv lock
+# Containerfile builds strictly with `uv sync --frozen --no-install-project`
 ```
 
 ### 3. Lint Your `Containerfile` with Hadolint (Containerized, Zero Install)

@@ -41,21 +41,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v7.1.0
+      - name: Set up uv & Python 3.12
+        uses: astral-sh/setup-uv@v10.4.2
         with:
+          version: "0.14.0"
           python-version: "3.12"
-          cache: "pip"
+          enable-cache: true
 
-      - name: Install runtime OS library (libmagic1) & Python dependencies
+      - name: Install runtime OS library (libmagic1) & frozen Python dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libmagic1
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          uv sync --frozen --no-install-project
 
       - name: Run pytest verification suite
-        run: pytest -v
+        run: uv run pytest -v
 
   container-security-and-build-test:
     name: Hardened Container Build, Scan & Air-Gapped Test (£0.00)
