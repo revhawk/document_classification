@@ -191,15 +191,27 @@ resource "aws_dynamodb_table" "ledger" {
 
   global_secondary_index {
     name            = "action_code-index"
-    hash_key        = "action_code"
-    range_key       = "weighted_confidence"
     projection_type = "ALL"
+
+    key_schema {
+      attribute_name = "action_code"
+      key_type       = "HASH"
+    }
+
+    key_schema {
+      attribute_name = "weighted_confidence"
+      key_type       = "RANGE"
+    }
   }
 
   global_secondary_index {
     name            = "sha256-index"
-    hash_key        = "content_sha256"
     projection_type = "ALL"
+
+    key_schema {
+      attribute_name = "content_sha256"
+      key_type       = "HASH"
+    }
   }
 
   server_side_encryption {

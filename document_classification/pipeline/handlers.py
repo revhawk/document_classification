@@ -24,6 +24,8 @@ from document_classification.classification.classifier_chain import (
     resolve_pinned_region,
     resolve_target_path,
 )
+from document_classification.hitl.app import _DASHBOARD_HTML
+from document_classification.ingestion.entity_extractor import flatten_leaf_taxonomy
 from document_classification.pipeline.pipeline_ops import (
     run_classify_batch,
     run_export_excel,
@@ -187,6 +189,16 @@ def hitl_api_handler(event: Dict[str, Any], context: Any = None) -> Dict[str, An
             "headers": {"Content-Type": "application/json"},
             "body": json.dumps(payload, ensure_ascii=False),
         }
+
+    if method == "GET" and path in ("/", "/index.html"):
+        return {
+            "statusCode": 200,
+            "headers": {"Content-Type": "text/html; charset=utf-8"},
+            "body": _DASHBOARD_HTML,
+        }
+
+    if method == "GET" and path.endswith("/api/taxonomy"):
+        return _resp(200, {"routes": sorted(flatten_leaf_taxonomy(taxonomy).keys())})
 
     if method == "GET" and path.endswith("/api/progress"):
         run_id = (

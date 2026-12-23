@@ -137,3 +137,9 @@ variable "allow_force_destroy" {
   type        = bool
   default     = false
 }
+
+variable "enable_hitl_api_gateway" {
+  description = "Expose an IAM-authenticated API Gateway HTTP API for the Web HITL & Live Progress Dashboard (£0 idle)"
+  type        = bool
+  default     = false
+}

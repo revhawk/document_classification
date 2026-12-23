@@ -41,7 +41,7 @@ def run_export_excel(
     """Export final approved OpenText Excel workbook & CSV merging AUTO_APPLY + HITL overrides."""
     records = ledger_store.list_all_records()
 
-    # Flatten extracted_entities for clean tabular export
+    # Flatten extracted_entities + OpenText metadata + PII compliance columns
     flat_rows: List[Dict[str, Any]] = []
     for r in records:
         row = dict(r)
@@ -50,6 +50,39 @@ def run_export_excel(
             row["extracted_entities_json"] = json.dumps(ent, ensure_ascii=False)
         row["sha256"] = row.get("content_sha256") or ""
         row["confidence_score"] = float(row.get("weighted_confidence") or 0.0)
+        final_route = str(row.get("final_route") or row.get("computed_route") or "")
+        row["has_pii"] = bool(row.get("has_pii", False))
+        row["pii_types_detected"] = str(row.get("pii_types") or "")
+        row["OT_Document_Type"] = final_route.split("/")[-1] if final_route else ""
+        row["OT_Date"] = str(
+            row.get("doc_date")
+            or ent.get("document_date")
+            or ent.get("invoice_date")
+            or ent.get("effective_date")
+            or ""
+        )
+        row["OT_Reference_ID"] = str(
+            row.get("doc_ref_id")
+            or ent.get("invoice_number")
+            or ent.get("po_number")
+            or ent.get("contract_id")
+            or ent.get("tax_id")
+            or ent.get("policy_number")
+            or ""
+        )
+        row["OT_Counterparty"] = str(
+            ent.get("vendor_name")
+            or ent.get("company_name")
+            or ent.get("counterparty")
+            or ent.get("party_name")
+            or ""
+        )
+        row["OT_Amount"] = str(
+            row.get("total_amount")
+            or ent.get("total_amount")
+            or ent.get("currency_amount")
+            or ""
+        )
         flat_rows.append(row)
 
     if flat_rows:
@@ -109,6 +142,29 @@ def run_export_excel(
         else df.iloc[0:0]
     )
 
+    # Cost, Deduplication & PII Compliance Telemetry Sheet (ADR-014 / ADR-015)
+    src_col = df["classification_source"].fillna("").astype(str) if (total > 0 and "classification_source" in df.columns) else pd.Series(dtype=str)
+    sha_saved = int((src_col == "dedup_sha256_cache").sum()) if total > 0 else 0
+    simhash_saved = int(src_col.str.startswith("simhash_template:").sum()) if total > 0 else 0
+    stage0_saved = int(src_col.str.startswith("stage0_rule:").sum()) if total > 0 else 0
+    guardrail_saved = int(src_col.str.startswith("guardrail_").sum()) if total > 0 else 0
+    zero_llm_total = sha_saved + simhash_saved + stage0_saved + guardrail_saved
+    llm_called = max(0, total - zero_llm_total)
+    pii_flagged = int(df["has_pii"].astype(bool).sum()) if (total > 0 and "has_pii" in df.columns) else 0
+    savings_pct = round((zero_llm_total / total) * 100.0, 2) if total > 0 else 0.0
+    df_cost = pd.DataFrame(
+        [
+            {"Metric": "Total Documents Exported", "Value": total},
+            {"Metric": "Zero-LLM Exact SHA-256 Duplicates Saved", "Value": sha_saved},
+            {"Metric": "Zero-LLM SimHash Template Siblings Saved", "Value": simhash_saved},
+            {"Metric": "Zero-LLM Stage-0 Deterministic Rules Saved", "Value": stage0_saved},
+            {"Metric": "Zero-LLM Triage Guardrail Short-Circuits", "Value": guardrail_saved},
+            {"Metric": "LLM-Classified Documents", "Value": llm_called},
+            {"Metric": "LLM Call Avoidance Savings (%)", "Value": savings_pct},
+            {"Metric": "Documents Flagged with PII (GDPR Audit)", "Value": pii_flagged},
+        ]
+    )
+
     excel_written = False
     try:
         import openpyxl  # noqa: F401
@@ -125,6 +181,7 @@ def run_export_excel(
                 writer, sheet_name="Skipped_And_Errors", index=False
             )
             df_summary.to_excel(writer, sheet_name="Executive_Summary", index=False)
+            df_cost.to_excel(writer, sheet_name="Cost_And_Savings", index=False)
         style_excel_output(output_excel)
         excel_written = True
     except ImportError:

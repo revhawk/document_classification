@@ -59,6 +59,10 @@ settings:
   in_scope_threshold: 0.45           # < 0.45 -> NEW_CATEGORY_CANDIDATE
   max_concurrency: 25
   batch_size: 50                     # Matches Step Functions Distributed Map ItemBatcher: 50
+  enable_simhash_clustering: true    # Cluster near-duplicate templates before LLM calls (ADR-015)
+  simhash_max_hamming: 4             # <= 4 differing bits out of 64 -> same template sibling
+  micro_batch_size: 5                # Pack up to 5 short docs per Bedrock Converse call (5x fewer RPM)
+  micro_batch_max_chars: 1600        # Docs longer than this run as individual calls for max accuracy
 
 # ==============================================================================
 # Stage-0 Deterministic Fast-Path Rules (Zero Model Cost)

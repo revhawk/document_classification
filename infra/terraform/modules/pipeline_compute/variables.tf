@@ -73,3 +73,9 @@ variable "log_retention_days" {
   type    = number
   default = 14
 }
+
+variable "enable_hitl_api_gateway" {
+  description = "Deploy an IAM-authenticated API Gateway HTTP API in front of the HITL dashboard Lambda"
+  type        = bool
+  default     = false
+}

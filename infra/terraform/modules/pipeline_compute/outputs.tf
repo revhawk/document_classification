@@ -17,3 +17,8 @@ output "resource_group_name" {
   description = "AWS Resource Group name grouping all tagged project services"
   value       = aws_resourcegroups_group.project.name
 }
+
+output "hitl_api_url" {
+  description = "HTTPS URL for the IAM-authenticated Web HITL Dashboard & Progress API (null unless enable_hitl_api_gateway = true and lambda_image_uri is set)"
+  value       = length(aws_apigatewayv2_api.hitl) > 0 ? aws_apigatewayv2_api.hitl[0].api_endpoint : null
+}

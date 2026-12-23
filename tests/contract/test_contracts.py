@@ -151,6 +151,15 @@ def test_contract_hitl_lambda_api_gateway_response(tmp_path, monkeypatch):
     assert body["schema_version"] == PROGRESS_SCHEMA_VERSION
     assert "overall_pct" in body
 
+    html_resp = hitl_api_handler({"httpMethod": "GET", "path": "/"})
+    assert html_resp["statusCode"] == 200
+    assert "text/html" in html_resp["headers"]["Content-Type"]
+    assert "Overall Pipeline Progress" in html_resp["body"]
+
+    tax_resp = hitl_api_handler({"httpMethod": "GET", "path": "/api/taxonomy"})
+    assert tax_resp["statusCode"] == 200
+    assert len(json.loads(tax_resp["body"])["routes"]) >= 18
+
 
 def test_contract_terraform_option2_locality_and_asl_wiring():
     tf_vars = open(

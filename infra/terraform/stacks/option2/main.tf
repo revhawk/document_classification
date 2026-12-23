@@ -48,21 +48,22 @@ module "storage" {
 module "pipeline_compute" {
   source = "../../modules/pipeline_compute"
 
-  name_prefix         = local.name_prefix
-  app_name            = var.app_name
-  stage               = var.stage
-  aws_region          = var.aws_region
-  account_id          = local.account_id
-  source_bucket_arn   = module.storage.source_bucket_arn
-  work_bucket_name    = module.storage.work_bucket_name
-  work_bucket_arn     = module.storage.work_bucket_arn
-  dynamodb_table_name = module.storage.dynamodb_table_name
-  dynamodb_table_arn  = module.storage.dynamodb_table_arn
-  lambda_image_uri    = var.lambda_image_uri
-  bedrock_model_id    = var.bedrock_model_id
-  asl_template_path   = local.asl_template_path
-  kms_key_arn         = local.kms_key_arn
-  subnet_ids          = var.enable_vpc_isolation ? module.vpc_endpoints[0].private_subnet_ids : []
-  security_group_ids  = var.enable_vpc_isolation ? [module.vpc_endpoints[0].lambda_security_group_id] : []
-  log_retention_days  = var.log_retention_days
+  name_prefix             = local.name_prefix
+  app_name                = var.app_name
+  stage                   = var.stage
+  aws_region              = var.aws_region
+  account_id              = local.account_id
+  source_bucket_arn       = module.storage.source_bucket_arn
+  work_bucket_name        = module.storage.work_bucket_name
+  work_bucket_arn         = module.storage.work_bucket_arn
+  dynamodb_table_name     = module.storage.dynamodb_table_name
+  dynamodb_table_arn      = module.storage.dynamodb_table_arn
+  lambda_image_uri        = var.lambda_image_uri
+  bedrock_model_id        = var.bedrock_model_id
+  asl_template_path       = local.asl_template_path
+  kms_key_arn             = local.kms_key_arn
+  subnet_ids              = var.enable_vpc_isolation ? module.vpc_endpoints[0].private_subnet_ids : []
+  security_group_ids      = var.enable_vpc_isolation ? [module.vpc_endpoints[0].lambda_security_group_id] : []
+  log_retention_days      = var.log_retention_days
+  enable_hitl_api_gateway = var.enable_hitl_api_gateway
 }

@@ -8,8 +8,13 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from document_classification.ingestion.entity_extractor import extract_deterministic_entities
-from document_classification.ingestion.extractor import compute_sha256, extract_document_signature
+from document_classification.ingestion.extractor import (
+    compute_sha256,
+    extract_document_signature,
+    extract_parent_folder_tokens,
+)
 from document_classification.ingestion.ocr_hooks import StubOCRHook
+from document_classification.ingestion.simhash import compute_simhash64
 from document_classification.pipeline.stages.common import (
     _emit_stage_progress,
     _materialize_item_to_local,
@@ -21,6 +26,7 @@ from document_classification.storage.sidecar import (
     advance_sidecar_stage,
     can_skip_stage,
     compute_file_id,
+    detect_pii_summary,
     new_sidecar,
     redact_pii_text,
 )
@@ -225,6 +231,16 @@ async def run_triage_extract_batch(
             triage_status = sig["triage_status"]
             needs_ocr = triage_status == "scanned_needs_ocr"
 
+            pii_summary = detect_pii_summary(sig["text_snippet"])
+            simhash64 = compute_simhash64(sig["text_snippet"]) if sig["text_snippet"] else None
+            folder_tokens = extract_parent_folder_tokens(logical_source) or sig.get("parent_folder_tokens", [])
+            raw_meta = sig.get("doc_metadata") or {}
+            safe_meta = (
+                {k: redact_pii_text(str(v)) for k, v in raw_meta.items()}
+                if redact_pii
+                else dict(raw_meta)
+            )
+
             snippet_saved = (
                 redact_pii_text(sig["text_snippet"]) if redact_pii else sig["text_snippet"]
             )
@@ -239,11 +255,15 @@ async def run_triage_extract_batch(
                 else {}
             )
 
+            sc["simhash64"] = simhash64
+            sc["pii"] = pii_summary
             sc["extraction"] = {
                 "triage_status": triage_status,
                 "mime_type": sig["mime_type"],
                 "title": redact_pii_text(sig["title"]) if redact_pii else sig["title"],
                 "top_heading": redact_pii_text(sig["top_heading"]) if redact_pii else sig["top_heading"],
+                "parent_folder_tokens": folder_tokens,
+                "doc_metadata": safe_meta,
                 "snippet": snippet_saved,
                 "text_length": sig["text_length"],
                 "is_corrupt_or_empty": sig["is_corrupt_or_empty"],

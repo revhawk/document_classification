@@ -16,7 +16,8 @@ bedrock_model_id = "mistral.ministral-3-8b-instruct" # Native single-region ON_D
 lambda_image_uri = ""
 
 # --- Personal AWS Lab (£0.00 idle) vs Hardened Client VPC ---
-enable_vpc_isolation = false # Set true in Client VPC for 2-AZ air-gapped PrivateLink VPC
-enable_kms_cmk       = false # Set true in Client VPC for Customer-Managed KMS encryption
-allow_force_destroy  = true  # Set false in prod!
+enable_vpc_isolation    = false # Set true in Client VPC for 2-AZ air-gapped PrivateLink VPC
+enable_kms_cmk          = false # Set true in Client VPC for Customer-Managed KMS encryption
+enable_hitl_api_gateway = false # Set true to deploy IAM-authenticated HTTPS Web HITL Dashboard (£0 idle)
+allow_force_destroy     = true  # Set false in prod!
 # existing_source_bucket_name = "client-existing-readonly-docs-bucket"

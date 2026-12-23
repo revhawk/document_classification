@@ -1,4 +1,4 @@
-"""Stage 3: Classify Lambda (Stage-0 Rules + Single-Pass Bedrock + Entity Weighting)."""
+"""Stage 3: Classify Lambda (Stage-0 Rules + SimHash Clustering + Micro-Batched Bedrock + AIMD)."""
 
 from __future__ import annotations
 
@@ -7,10 +7,17 @@ import json
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from document_classification.classification.backends import ClassifierBackend
+from document_classification.classification.backends import (
+    ClassificationDecision,
+    ClassifierBackend,
+)
 from document_classification.classification.catalog import (
     _match_deterministic_rule,
     resolve_target_path,
+)
+from document_classification.classification.microbatch import (
+    AdaptiveRateLimiter,
+    limiter_slot,
 )
 from document_classification.ingestion.entity_extractor import (
     combine_weighted_confidence,
@@ -18,6 +25,7 @@ from document_classification.ingestion.entity_extractor import (
     flatten_leaf_taxonomy,
     merge_entities,
 )
+from document_classification.ingestion.simhash import cluster_near_duplicates
 from document_classification.pipeline.stages.common import (
     _emit_stage_progress,
     _sidecar_to_ledger_record,
@@ -31,6 +39,30 @@ from document_classification.storage.sidecar import (
 )
 
 
+def _build_doc_evidence(sc: Dict[str, Any], det_entities: Dict[str, Any]) -> str:
+    """Build rich classification evidence including free on-disk folder path & embedded metadata."""
+    ext_info = sc.get("extraction", {})
+    title = ext_info.get("title", "")
+    top_heading = ext_info.get("top_heading", "")
+    snippet = ext_info.get("snippet", "")
+    folder_tokens = ext_info.get("parent_folder_tokens") or []
+    doc_meta = ext_info.get("doc_metadata") or {}
+
+    lines = [
+        f"File Name: {sc['file_name']}",
+        f"Format: {sc['format_ext']}",
+    ]
+    if folder_tokens:
+        lines.append(f"Parent Folder Path: {' / '.join(str(t) for t in folder_tokens)}")
+    if doc_meta:
+        lines.append(f"Embedded Metadata: {json.dumps(doc_meta, ensure_ascii=False)}")
+    lines.append(f"Document Title: {title or 'N/A'}")
+    lines.append(f"Top Heading: {top_heading or 'N/A'}")
+    lines.append(f"Pre-Extracted Entities: {json.dumps(det_entities, ensure_ascii=False)}")
+    lines.append(f"Content Snippet:\n{snippet}")
+    return "\n".join(lines)
+
+
 async def run_classify_batch(
     batch_payload: Dict[str, Any],
     *,
@@ -42,7 +74,7 @@ async def run_classify_batch(
     escalation_classifier: Optional[ClassifierBackend] = None,
     internal_concurrency: int = 10,
 ) -> Dict[str, Any]:
-    """Classify a batch of triaged sidecars concurrently with entity-weighted scoring."""
+    """Classify a batch of triaged sidecars with SimHash clustering, micro-batching & AIMD."""
     run_id = str(batch_payload.get("run_id") or "default")
     items = list(batch_payload.get("batch_items", []))
     settings = catalog.get("settings", {})
@@ -58,13 +90,27 @@ async def run_classify_batch(
     min_margin_threshold = float(settings.get("min_margin_threshold", 0.15))
     in_scope_threshold = float(settings.get("in_scope_threshold", 0.45))
 
+    enable_simhash = bool(settings.get("enable_simhash_clustering", True))
+    simhash_max_hamming = int(settings.get("simhash_max_hamming", 4))
+    micro_batch_size = max(1, int(settings.get("micro_batch_size", 5)))
+    micro_batch_max_chars = int(settings.get("micro_batch_max_chars", 1_600))
+
     leaves = flatten_leaf_taxonomy(taxonomy)
     leaf_criteria = {
         route_key: f"{meta['document_description']} (Expected fields: {', '.join(meta['expected_entities'].keys()) or 'general'})"
         for route_key, meta in leaves.items()
     }
+    classify_instructions = (
+        "Select the single best leaf folder route (`Domain/SubDomain/Leaf`) "
+        "matching the document description, and extract key structured fields."
+    )
 
-    sem = asyncio.Semaphore(max(1, internal_concurrency))
+    limiter = AdaptiveRateLimiter(
+        initial_limit=max(1, internal_concurrency),
+        min_limit=max(1, min(2, internal_concurrency)),
+        max_limit=max(internal_concurrency, 20),
+    )
+
     records_to_write: List[Dict[str, Any]] = []
     deltas: Dict[str, int] = {
         "classified_count": 0,
@@ -74,17 +120,23 @@ async def run_classify_batch(
         "unreadable_count": 0,
         "error_count": 0,
         "stage0_saved_count": 0,
+        "simhash_saved_count": 0,
     }
 
-    async def _classify_one(item: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Dict[str, int]]:
-        local_deltas: Dict[str, int] = {}
-        if item.get("skip_classify"):
-            return None, local_deltas
+    def _add_deltas(d: Dict[str, int]) -> None:
+        for k, v in d.items():
+            deltas[k] = deltas.get(k, 0) + v
 
+    # --- Phase 1: Load sidecars, handle zero-waste restarts & Stage-0 deterministic rules ---
+    pending_llm: List[Dict[str, Any]] = []
+
+    for item in items:
+        if item.get("skip_classify"):
+            continue
         file_id = str(item["file_id"])
         sc = await asyncio.to_thread(sidecar_store.get, file_id)
         if not sc:
-            return None, local_deltas
+            continue
 
         # Zero-waste restart check: skip Bedrock if already classified under current catalog_version
         if can_skip_stage(
@@ -97,25 +149,25 @@ async def run_classify_batch(
                 clf = sc.get("classification") or {}
                 if clf.get("classification_source") != "dedup_sha256_cache":
                     ac = clf.get("action_code")
-                    local_deltas["classified_count"] = 1
+                    resumed_d: Dict[str, int] = {"classified_count": 1}
                     if ac == "AUTO_APPLY":
-                        local_deltas["auto_apply_count"] = 1
+                        resumed_d["auto_apply_count"] = 1
                     elif ac == "REVIEW_AMBIGUOUS":
-                        local_deltas["review_ambiguous_count"] = 1
+                        resumed_d["review_ambiguous_count"] = 1
                     elif ac == "NEW_CATEGORY_CANDIDATE":
-                        local_deltas["new_category_count"] = 1
+                        resumed_d["new_category_count"] = 1
                     elif ac == "UNREADABLE_SOURCE":
-                        local_deltas["unreadable_count"] = 1
+                        resumed_d["unreadable_count"] = 1
                     elif ac == "PROCESSING_ERROR":
-                        local_deltas["error_count"] = 1
-            return None, local_deltas
+                        resumed_d["error_count"] = 1
+                    _add_deltas(resumed_d)
+            continue
 
         ext_info = sc.get("extraction", {})
         title = ext_info.get("title", "")
         top_heading = ext_info.get("top_heading", "")
         snippet = ext_info.get("snippet", "")
         det_entities = dict(sc.get("entities", {}).get("extracted") or {})
-
         t0 = time.perf_counter()
 
         # Stage-0 Deterministic Fast-Path (0ms LLM cost!)
@@ -153,75 +205,166 @@ async def run_classify_batch(
             sc["telemetry"]["classify_ms"] = int((time.perf_counter() - t0) * 1000)
             advance_sidecar_stage(sc, "CLASSIFIED", note="stage0_fast_path")
             uri = await asyncio.to_thread(sidecar_store.put, sc)
-            local_deltas = {"classified_count": 1, "auto_apply_count": 1, "stage0_saved_count": 1}
-            return _sidecar_to_ledger_record(sc, uri), local_deltas
+            records_to_write.append(_sidecar_to_ledger_record(sc, uri))
+            _add_deltas({"classified_count": 1, "auto_apply_count": 1, "stage0_saved_count": 1})
+            continue
 
-        # Single-Pass Classification + Structured Entity Extraction
-        doc_evidence = (
-            f"File Name: {sc['file_name']}\n"
-            f"Format: {sc['format_ext']}\n"
-            f"Document Title: {title or 'N/A'}\n"
-            f"Top Heading: {top_heading or 'N/A'}\n"
-            f"Pre-Extracted Entities: {json.dumps(det_entities, ensure_ascii=False)}\n"
-            f"Content Snippet:\n{snippet}"
+        pending_llm.append(
+            {
+                "file_id": file_id,
+                "sc": sc,
+                "det_entities": det_entities,
+                "evidence": _build_doc_evidence(sc, det_entities),
+                "simhash64": sc.get("simhash64"),
+                "t0": t0,
+            }
         )
 
-        async with sem:
+    # --- Phase 2: SimHash Near-Duplicate / Template Clustering (ADR-015) ---
+    if enable_simhash and len(pending_llm) > 1:
+        cluster_map = cluster_near_duplicates(
+            [(p["file_id"], p["simhash64"]) for p in pending_llm],
+            max_hamming=simhash_max_hamming,
+        )
+    else:
+        cluster_map = {p["file_id"]: p["file_id"] for p in pending_llm}
+
+    canonical_items = [p for p in pending_llm if cluster_map[p["file_id"]] == p["file_id"]]
+    sibling_items = [p for p in pending_llm if cluster_map[p["file_id"]] != p["file_id"]]
+
+    # --- Phase 3: Classify Canonical Reps via Micro-Batching + AIMD Rate Limiter ---
+    decisions: Dict[str, ClassificationDecision] = {}
+    errors: Dict[str, Exception] = {}
+
+    batch_fn = getattr(classifier, "classify_batch", None)
+    has_batch_api = callable(batch_fn)
+    short_reps = [
+        p
+        for p in canonical_items
+        if has_batch_api and micro_batch_size > 1 and len(p["evidence"]) <= micro_batch_max_chars
+    ]
+    single_reps = [p for p in canonical_items if p not in short_reps]
+
+    async def _run_micro_batch(chunk: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Run one packed Bedrock/Mock micro-batch; return any missing items for single fallback."""
+        if not callable(batch_fn):
+            return chunk
+        docs = [(p["file_id"], p["evidence"]) for p in chunk]
+        async with limiter_slot(limiter):
             try:
-                decision = await classifier.classify(
-                    document_state=doc_evidence,
-                    instructions=(
-                        "Select the single best leaf folder route (`Domain/SubDomain/Leaf`) "
-                        "matching the document description, and extract key structured fields."
-                    ),
+                batch_res = await batch_fn(
+                    documents=docs,
+                    instructions=classify_instructions,
+                    criteria=leaf_criteria,
+                    evaluate_readability=True,
+                    evaluate_in_scope=True,
+                )
+            except Exception:
+                # Safe fallback: retry each doc individually
+                return chunk
+
+        missing: List[Dict[str, Any]] = []
+        for p in chunk:
+            fid = p["file_id"]
+            if fid in batch_res:
+                decisions[fid] = batch_res[fid]
+            else:
+                missing.append(p)
+        return missing
+
+    if short_reps:
+        mb_chunks = [
+            short_reps[i : i + micro_batch_size]
+            for i in range(0, len(short_reps), micro_batch_size)
+        ]
+        fallback_lists = await asyncio.gather(*(_run_micro_batch(c) for c in mb_chunks))
+        for fl in fallback_lists:
+            single_reps.extend(fl)
+
+    async def _run_single(p: Dict[str, Any]) -> None:
+        fid = p["file_id"]
+        async with limiter_slot(limiter):
+            try:
+                decisions[fid] = await classifier.classify(
+                    document_state=p["evidence"],
+                    instructions=classify_instructions,
                     criteria=leaf_criteria,
                     evaluate_readability=True,
                     evaluate_in_scope=True,
                 )
             except Exception as exc:
-                sc["telemetry"]["classify_ms"] = int((time.perf_counter() - t0) * 1000)
-                sc["classification"] = {
-                    "action_code": "PROCESSING_ERROR",
-                    "assigned_category": "ERROR",
-                    "computed_route": "_processing_error",
-                    "target_path": "N/A - RETRYABLE PROCESSING ERROR",
-                    "model_confidence": 0.0,
-                    "entity_match_score": 0.0,
-                    "weighted_confidence": 0.0,
-                    "classification_source": "runtime_exception",
-                    "reasoning": f"Classification failed ({type(exc).__name__}): {exc}",
-                }
-                uri = await asyncio.to_thread(sidecar_store.put, sc)
-                local_deltas = {"error_count": 1}
-                rec = _sidecar_to_ledger_record(sc, uri)
-                rec["error_log"] = str(exc)
-                return rec, local_deltas
+                errors[fid] = exc
 
-        # Optional borderline escalation to stronger single-region model (zero quality loss!)
+    if single_reps:
+        await asyncio.gather(*(_run_single(p) for p in single_reps))
+
+    # Optional borderline escalation for canonical reps (zero quality loss!)
+    async def _maybe_escalate(p: Dict[str, Any]) -> None:
+        fid = p["file_id"]
+        dec = decisions.get(fid)
         if (
-            escalation_classifier is not None
-            and decision.is_readable >= readability_threshold
-            and decision.in_scope >= in_scope_threshold
-            and review_threshold <= decision.confidence < auto_apply_threshold
+            escalation_classifier is None
+            or dec is None
+            or dec.is_readable < readability_threshold
+            or dec.in_scope < in_scope_threshold
+            or not (review_threshold <= dec.confidence < auto_apply_threshold)
         ):
-            async with sem:
-                try:
-                    esc_dec = await escalation_classifier.classify(
-                        document_state=doc_evidence,
-                        instructions=(
-                            "Borderline document escalated for high-precision leaf classification "
-                            "and structured entity extraction."
-                        ),
-                        criteria=leaf_criteria,
-                        evaluate_readability=True,
-                        evaluate_in_scope=True,
-                    )
-                    decision = esc_dec
-                except Exception:
-                    pass
+            return
+        async with limiter_slot(limiter):
+            try:
+                decisions[fid] = await escalation_classifier.classify(
+                    document_state=p["evidence"],
+                    instructions=(
+                        "Borderline document escalated for high-precision leaf classification "
+                        "and structured entity extraction."
+                    ),
+                    criteria=leaf_criteria,
+                    evaluate_readability=True,
+                    evaluate_in_scope=True,
+                )
+            except Exception:
+                pass
 
-        merged_entities = merge_entities(
-            det_entities, decision.extracted_entities, redact_pii=redact_pii
+    if escalation_classifier is not None and canonical_items:
+        await asyncio.gather(*(_maybe_escalate(p) for p in canonical_items))
+
+    # --- Phase 4: Finalize Canonical Reps & Propagate to SimHash Template Siblings ---
+    async def _finalize_item(
+        p: Dict[str, Any], *, canonical_id: Optional[str] = None
+    ) -> Tuple[Dict[str, Any], Dict[str, int]]:
+        fid = p["file_id"]
+        sc = p["sc"]
+        det_entities = p["det_entities"]
+        t0 = p["t0"]
+        lookup_id = canonical_id or fid
+
+        if lookup_id in errors or lookup_id not in decisions:
+            exc = errors.get(lookup_id) or RuntimeError("Classifier returned no decision.")
+            sc["telemetry"]["classify_ms"] = int((time.perf_counter() - t0) * 1000)
+            sc["classification"] = {
+                "action_code": "PROCESSING_ERROR",
+                "assigned_category": "ERROR",
+                "computed_route": "_processing_error",
+                "target_path": "N/A - RETRYABLE PROCESSING ERROR",
+                "model_confidence": 0.0,
+                "entity_match_score": 0.0,
+                "weighted_confidence": 0.0,
+                "classification_source": "runtime_exception",
+                "reasoning": f"Classification failed ({type(exc).__name__}): {exc}",
+            }
+            uri = await asyncio.to_thread(sidecar_store.put, sc)
+            rec = _sidecar_to_ledger_record(sc, uri)
+            rec["error_log"] = str(exc)
+            return rec, {"error_count": 1}
+
+        decision = decisions[lookup_id]
+        is_sibling = canonical_id is not None
+
+        # Siblings keep their OWN deterministic entities (never copy counterparty/dates from rep!)
+        merged_entities = (
+            det_entities
+            if is_sibling
+            else merge_entities(det_entities, decision.extracted_entities, redact_pii=redact_pii)
         )
         selected_leaf = decision.selected_choice
         leaf_meta = leaves.get(selected_leaf, {})
@@ -237,14 +380,13 @@ async def run_classify_batch(
             decision.probabilities.get(decision.runner_up) if decision.runner_up else None
         )
 
-        # Apply action-code gates using weighted confidence + readability + in_scope + margin
         if decision.is_readable < readability_threshold:
             action_code = "UNREADABLE_SOURCE"
             assigned_cat = "UNREADABLE"
             computed_route = "_unreadable"
             target_path = "N/A - UNREADABLE CONTENT"
             final_weighted = 0.0
-            local_deltas = {"classified_count": 1, "unreadable_count": 1}
+            local_deltas: Dict[str, int] = {"classified_count": 1, "unreadable_count": 1}
         elif decision.in_scope < in_scope_threshold or weighted_conf < review_threshold:
             action_code = "NEW_CATEGORY_CANDIDATE"
             assigned_cat = "NEW_CATEGORY_CANDIDATE"
@@ -256,7 +398,11 @@ async def run_classify_batch(
             action_code = "REVIEW_AMBIGUOUS"
             assigned_cat = selected_leaf
             route_parts = selected_leaf.split("/")
-            computed_route = "/".join(route_parts[:-1] + ["_manual_review"]) if len(route_parts) > 1 else "_manual_review"
+            computed_route = (
+                "/".join(route_parts[:-1] + ["_manual_review"])
+                if len(route_parts) > 1
+                else "_manual_review"
+            )
             target_path = resolve_target_path(taxonomy, computed_route.split("/"))
             final_weighted = weighted_conf
             local_deltas = {"classified_count": 1, "review_ambiguous_count": 1}
@@ -264,9 +410,14 @@ async def run_classify_batch(
             action_code = "AUTO_APPLY"
             assigned_cat = selected_leaf
             computed_route = selected_leaf
-            target_path = leaf_meta.get("target_path") or resolve_target_path(taxonomy, selected_leaf.split("/"))
+            target_path = leaf_meta.get("target_path") or resolve_target_path(
+                taxonomy, selected_leaf.split("/")
+            )
             final_weighted = weighted_conf
             local_deltas = {"classified_count": 1, "auto_apply_count": 1}
+
+        if is_sibling:
+            local_deltas["simhash_saved_count"] = 1
 
         sc["catalog_version"] = catalog_version
         sc["entities"] = {
@@ -287,27 +438,39 @@ async def run_classify_batch(
             "margin": decision.margin,
             "readability_score": round(decision.is_readable, 4),
             "in_scope_score": round(decision.in_scope, 4),
-            "classification_source": decision.model_used,
-            "reasoning": decision.reasoning,
+            "classification_source": (
+                f"simhash_template:{canonical_id}" if is_sibling else decision.model_used
+            ),
+            "reasoning": (
+                f"Near-duplicate template sibling of file_id={canonical_id} (zero LLM cost). {decision.reasoning}"
+                if is_sibling
+                else decision.reasoning
+            ),
         }
         sc["hitl"]["status"] = (
-            "PENDING" if action_code in ("REVIEW_AMBIGUOUS", "NEW_CATEGORY_CANDIDATE") else "NOT_REQUIRED"
+            "PENDING"
+            if action_code in ("REVIEW_AMBIGUOUS", "NEW_CATEGORY_CANDIDATE")
+            else "NOT_REQUIRED"
         )
         sc["telemetry"]["classify_ms"] = int((time.perf_counter() - t0) * 1000)
-        sc["telemetry"]["input_tokens"] = decision.input_tokens
-        sc["telemetry"]["output_tokens"] = decision.output_tokens
-        sc["telemetry"]["cache_read_tokens"] = decision.cache_read_tokens
+        sc["telemetry"]["input_tokens"] = 0 if is_sibling else decision.input_tokens
+        sc["telemetry"]["output_tokens"] = 0 if is_sibling else decision.output_tokens
+        sc["telemetry"]["cache_read_tokens"] = 0 if is_sibling else decision.cache_read_tokens
 
         advance_sidecar_stage(sc, "CLASSIFIED", note=action_code)
         uri = await asyncio.to_thread(sidecar_store.put, sc)
         return _sidecar_to_ledger_record(sc, uri), local_deltas
 
-    batch_out = await asyncio.gather(*(_classify_one(it) for it in items))
-    for rec, d in batch_out:
-        if rec is not None:
+    finalize_tasks = [
+        _finalize_item(p, canonical_id=None) for p in canonical_items
+    ] + [
+        _finalize_item(p, canonical_id=cluster_map[p["file_id"]]) for p in sibling_items
+    ]
+    if finalize_tasks:
+        finalized = await asyncio.gather(*finalize_tasks)
+        for rec, d in finalized:
             records_to_write.append(rec)
-        for k, v in d.items():
-            deltas[k] = deltas.get(k, 0) + v
+            _add_deltas(d)
 
     if records_to_write:
         await asyncio.to_thread(ledger_store.batch_put_records, records_to_write)
@@ -324,6 +487,5 @@ async def run_classify_batch(
         "run_id": run_id,
         "processed_in_batch": len(records_to_write),
         "deltas": deltas,
+        "throttle_events": limiter.throttle_events,
     }
-
-

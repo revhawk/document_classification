@@ -47,6 +47,7 @@ PROGRESS_FIELDS = (
     "unreadable_count",
     "error_count",
     "dedup_saved_count",
+    "simhash_saved_count",
     "stage0_saved_count",
     "hitl_reviewed_count",
     "exported_count",

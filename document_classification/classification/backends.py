@@ -330,6 +330,173 @@ class AWSBedrockClassifier:
             cache_read_tokens=usage["cache_read_tokens"],
         )
 
+    async def classify_batch(
+        self,
+        *,
+        documents: List[tuple[str, str]],
+        instructions: str,
+        criteria: Dict[str, str],
+        evaluate_readability: bool = False,
+        evaluate_in_scope: bool = False,
+    ) -> Dict[str, ClassificationDecision]:
+        """Pack multiple short documents into ONE single-region Bedrock Converse call (5-8x lower RPM)."""
+        if not documents:
+            return {}
+        if len(documents) == 1:
+            did, state = documents[0]
+            return {
+                did: await self.classify(
+                    document_state=state,
+                    instructions=instructions,
+                    criteria=criteria,
+                    evaluate_readability=evaluate_readability,
+                    evaluate_in_scope=evaluate_in_scope,
+                )
+            }
+
+        keys = list(criteria.keys())
+        criteria_lines = "\n".join(f"- {k}: {v}" for k, v in criteria.items())
+        system_text = (
+            "You are a deterministic enterprise document classification engine operating strictly "
+            "within UK/Ireland AWS data boundaries. Classify EVERY document in the batch independently "
+            "using the provided tool.\n\n"
+            f"Instructions:\n{instructions}\n\n"
+            f"Allowed Categories:\n{criteria_lines}"
+        )
+        doc_blocks = "\n\n".join(
+            f"=== DOCUMENT doc_id={did} ===\n{state}" for did, state in documents
+        )
+        user_text = (
+            f"Classify all {len(documents)} documents below and return one entry per doc_id "
+            f"using the classify_document_batch tool:\n\n{doc_blocks}"
+        )
+
+        item_props: Dict[str, Any] = {
+            "doc_id": {"type": "string"},
+            "selected_choice": {"type": "string", "enum": keys},
+            "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+            "probabilities": {
+                "type": "object",
+                "properties": {k: {"type": "number", "minimum": 0.0, "maximum": 1.0} for k in keys},
+            },
+            "reasoning": {"type": "string"},
+            "extracted_entities": {"type": "object"},
+        }
+        req_fields = ["doc_id", "selected_choice", "confidence", "reasoning"]
+        if evaluate_readability:
+            item_props["is_readable"] = {"type": "number", "minimum": 0.0, "maximum": 1.0}
+            req_fields.append("is_readable")
+        if evaluate_in_scope:
+            item_props["in_scope"] = {"type": "number", "minimum": 0.0, "maximum": 1.0}
+            req_fields.append("in_scope")
+
+        tool_config = {
+            "tools": [
+                {
+                    "toolSpec": {
+                        "name": "classify_document_batch",
+                        "description": "Return calibrated classifications and entities for every doc_id in the batch.",
+                        "inputSchema": {
+                            "json": {
+                                "type": "object",
+                                "properties": {
+                                    "results": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": item_props,
+                                            "required": req_fields,
+                                        },
+                                    }
+                                },
+                                "required": ["results"],
+                            }
+                        },
+                    }
+                }
+            ],
+            "toolChoice": {"tool": {"name": "classify_document_batch"}},
+        }
+        system_blocks: List[Dict[str, Any]] = [{"text": system_text}]
+        if self.enable_prompt_caching:
+            system_blocks.append({"cachePoint": {"type": "default"}})
+
+        def _invoke_batch_sync() -> tuple[Dict[str, Any], Dict[str, int]]:
+            client = self._get_client()
+            max_batch_tokens = min(4096, max(self.max_tokens * len(documents), 1024))
+            try:
+                response = client.converse(
+                    modelId=self.model_id,
+                    system=system_blocks,
+                    messages=[{"role": "user", "content": [{"text": user_text}]}],
+                    inferenceConfig={"temperature": 0.0, "maxTokens": max_batch_tokens},
+                    toolConfig=tool_config,
+                )
+            except Exception as exc:
+                if self.enable_prompt_caching and "cache" in str(exc).lower():
+                    response = client.converse(
+                        modelId=self.model_id,
+                        system=[system_blocks[0]],
+                        messages=[{"role": "user", "content": [{"text": user_text}]}],
+                        inferenceConfig={"temperature": 0.0, "maxTokens": max_batch_tokens},
+                        toolConfig=tool_config,
+                    )
+                else:
+                    raise
+
+            usage_raw = response.get("usage", {})
+            u = {
+                "input_tokens": int(usage_raw.get("inputTokens", 0)),
+                "output_tokens": int(usage_raw.get("outputTokens", 0)),
+                "cache_read_tokens": int(usage_raw.get("cacheReadInputTokens", 0)),
+            }
+            blocks = response.get("output", {}).get("message", {}).get("content", [])
+            for block in blocks:
+                if "toolUse" in block and block["toolUse"].get("name") == "classify_document_batch":
+                    return dict(block["toolUse"].get("input", {})), u
+            raise RuntimeError(f"Bedrock did not return classify_document_batch tool output: {response}")
+
+        payload, usage = await asyncio.to_thread(_invoke_batch_sync)
+        raw_results = payload.get("results") or []
+        n = max(1, len(documents))
+        out: Dict[str, ClassificationDecision] = {}
+        valid_ids = {did for did, _ in documents}
+        for entry in raw_results:
+            if not isinstance(entry, dict):
+                continue
+            did = str(entry.get("doc_id") or "")
+            if did not in valid_ids:
+                continue
+            raw_probs = entry.get("probabilities")
+            probs, choice, conf, runner_up, margin = _normalize_probabilities(
+                raw_probs if isinstance(raw_probs, dict) else {},
+                keys,
+                str(entry.get("selected_choice") or ""),
+                float(entry.get("confidence") or 0.0),
+            )
+            raw_entities = entry.get("extracted_entities")
+            entities = (
+                {str(k): str(v) for k, v in raw_entities.items() if v is not None and str(v).strip()}
+                if isinstance(raw_entities, dict)
+                else {}
+            )
+            out[did] = ClassificationDecision(
+                selected_choice=choice,
+                confidence=conf,
+                probabilities=probs,
+                runner_up=runner_up,
+                margin=margin,
+                is_readable=float(entry.get("is_readable", 1.0)),
+                in_scope=float(entry.get("in_scope", 1.0)),
+                reasoning=str(entry.get("reasoning", "")),
+                model_used=f"bedrock:{self.region}:{self.model_id}:microbatch",
+                extracted_entities=entities,
+                input_tokens=usage["input_tokens"] // n,
+                output_tokens=usage["output_tokens"] // n,
+                cache_read_tokens=usage["cache_read_tokens"] // n,
+            )
+        return out
+
 
 class MockClassifier:
     """£0.00 deterministic offline & AWS infrastructure-benchmark classifier.
@@ -399,6 +566,28 @@ class MockClassifier:
             model_used=f"mock:{self.region}:deterministic",
             extracted_entities=extract_deterministic_entities(document_state),
         )
+
+    async def classify_batch(
+        self,
+        *,
+        documents: List[tuple[str, str]],
+        instructions: str,
+        criteria: Dict[str, str],
+        evaluate_readability: bool = False,
+        evaluate_in_scope: bool = False,
+    ) -> Dict[str, ClassificationDecision]:
+        out: Dict[str, ClassificationDecision] = {}
+        for did, state in documents:
+            dec = await self.classify(
+                document_state=state,
+                instructions=instructions,
+                criteria=criteria,
+                evaluate_readability=evaluate_readability,
+                evaluate_in_scope=evaluate_in_scope,
+            )
+            dec.model_used = f"mock:{self.region}:microbatch"
+            out[did] = dec
+        return out
 
 
 class AWSSageMakerRuntimeClassifier:

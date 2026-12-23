@@ -21,6 +21,8 @@ This log records every major architectural, security, performance, cost, and tes
 | **ADR-011** | Strict Script Separation: `build.sh` (Build/Scan/Test), `run.sh` (Runtime), `deploy.sh`/`teardown.sh` (AWS) | Accepted | Operational Clarity & Reproducibility |
 | **ADR-012** | Modular Python Package (`document_classification/`) + 5-Tier Testing Pyramid in GitHub Actions & Local | Accepted | Maintainability, Guardrail Assurance & CI/Local Parity |
 | **ADR-013** | Modular Terraform IaC for Option 2 (Personal AWS £0 Idle vs. Client VPC Air-Gapped PrivateLink + CMK) | Accepted | Reproducible Deployments & Client VPC Handoff |
+| **ADR-014** | Free On-Disk Metadata, PII/OpenText Manifest Columns & `.eml`/`.xlsx` Support (£0 New Deps) | Accepted | Higher Classification Accuracy & Client Business Value |
+| **ADR-015** | SimHash Template Clustering + Multi-Doc Bedrock Micro-Batching + AIMD Adaptive Rate Limiter | Accepted | 3–5× Lower Bedrock RPM/Cost & Guaranteed ≤10-Min 80k SLA |
 
 ---
 
@@ -113,3 +115,19 @@ This log records every major architectural, security, performance, cost, and tes
   - **Strict Locality Baked into IaC:** Variable validation blocks reject non-UK/Ireland regions and cross-region Bedrock profiles at `terraform plan` time; IAM roles include explicit `Deny` statements on foreign regions and `:inference-profile/*`; Step Functions renders [remediation_workflow.asl.json](file:///home/reg/Coding/document_classification/step_functions/remediation_workflow.asl.json) directly via `templatefile(...)` (zero drift).
   - Validated automatically on every push/PR via `terraform fmt -check`, `terraform validate`, Trivy IaC config scanning, and contract tests — and locally via `./build.sh tf-validate`.
 - **Consequences:** One-stack reproducible Option 2 deployment across both £0-idle personal testing and air-gapped enterprise VPCs.
+
+### ADR-014: Free On-Disk Metadata, PII/OpenText Manifest Columns & `.eml`/`.xlsx` Support
+- **Context:** Real enterprise drives include ~15–25% emails (`.eml`) and spreadsheets (`.xlsx`), and files already carry high-signal folder paths and embedded document metadata (`author`, `subject`, `keywords`, `category`) at £0 cost. Meanwhile, we already run PII regexes during extraction without surfacing GDPR exposure or OpenText metadata columns in `remediation_manifest.xlsx`.
+- **Decision:**
+  - Expand [extractor.py](file:///home/reg/Coding/document_classification/document_classification/ingestion/extractor.py) with pure-stdlib `.eml` and read-only streaming `.xlsx` (`openpyxl`) extractors — zero new dependencies / zero CVE impact.
+  - Harvest `parent_folder_tokens` (up to 3 meaningful directory levels) and embedded `doc_metadata` into sidecars and classification evidence.
+  - Persist zero-raw-PII `detect_pii_summary()` (`has_pii`, `types`, `counts`) in [sidecar.py](file:///home/reg/Coding/document_classification/document_classification/storage/sidecar.py) and export dedicated `has_pii`, `pii_types_detected`, `OT_Document_Type`, `OT_Date`, `OT_Reference_ID`, `OT_Counterparty`, `OT_Amount` columns plus a 5th Excel sheet (`Cost_And_Savings`) in [export.py](file:///home/reg/Coding/document_classification/document_classification/pipeline/stages/export.py).
+- **Consequences:** Higher classification accuracy on sparse files, expanded enterprise format coverage, and an immediately actionable OpenText + GDPR audit workbook.
+
+### ADR-015: SimHash Template Clustering, Multi-Doc Micro-Batching & AIMD Rate Limiter
+- **Context:** At 80,000 documents in ≤ 10 minutes, individual Bedrock calls can hit regional Requests-Per-Minute (RPM) quotas (~130 req/sec) and redundantly re-classify thousands of near-identical vendor invoices or NDA templates that differ only in numbers/dates (different SHA-256).
+- **Decision:**
+  - Implement pure-stdlib 64-bit boilerplate SimHash ([simhash.py](file:///home/reg/Coding/document_classification/document_classification/ingestion/simhash.py)) masking numbers/dates/currency before shingling; cluster template siblings (`hamming_distance <= 4`) in [classify.py](file:///home/reg/Coding/document_classification/document_classification/pipeline/stages/classify.py) so only canonical representatives invoke Bedrock while siblings keep their own per-doc extracted entities & entity-weighted confidence.
+  - Pack up to `micro_batch_size: 5` short documents into a single Bedrock `Converse` tool-use call (`classify_batch` in [backends.py](file:///home/reg/Coding/document_classification/document_classification/classification/backends.py)) with automatic single-doc fallback for any missing ID — cutting Bedrock RPM pressure by ~5×.
+  - Wrap concurrent LLM calls in an async AIMD controller ([microbatch.py](file:///home/reg/Coding/document_classification/document_classification/classification/microbatch.py)) that halves concurrency on `ThrottlingException` / HTTP 429 and recovers additively on clean responses.
+- **Consequences:** 3–5× lower Bedrock API call volume and smooth throttling resilience across 200 concurrent Lambdas without compromising classification quality.

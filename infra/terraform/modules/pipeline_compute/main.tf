@@ -398,7 +398,83 @@ resource "aws_sfn_state_machine" "pipeline" {
 }
 
 # ==============================================================================
-# 4. AWS Resource Group (Unified Service Visibility by Project + Stage Tags)
+# 4. Optional Hardened HTTP API Gateway for Web HITL & Live Progress Dashboard
+# ==============================================================================
+
+resource "aws_cloudwatch_log_group" "hitl_api" {
+  count             = local.deploy_lambdas && var.enable_hitl_api_gateway ? 1 : 0
+  name              = "/aws/apigateway/${var.name_prefix}-hitl"
+  retention_in_days = var.log_retention_days
+  kms_key_id        = var.kms_key_arn
+}
+
+resource "aws_apigatewayv2_api" "hitl" {
+  count         = local.deploy_lambdas && var.enable_hitl_api_gateway ? 1 : 0
+  name          = "${var.name_prefix}-hitl-api"
+  protocol_type = "HTTP"
+  description   = "Authenticated HTTPS endpoint for Option 2 Web HITL Dashboard & Live Progress API"
+}
+
+resource "aws_apigatewayv2_integration" "hitl_lambda" {
+  count                  = local.deploy_lambdas && var.enable_hitl_api_gateway ? 1 : 0
+  api_id                 = aws_apigatewayv2_api.hitl[0].id
+  integration_type       = "AWS_PROXY"
+  integration_uri        = aws_lambda_function.stage["hitl_api"].invoke_arn
+  payload_format_version = "2.0"
+}
+
+resource "aws_apigatewayv2_route" "hitl_default" {
+  count              = local.deploy_lambdas && var.enable_hitl_api_gateway ? 1 : 0
+  api_id             = aws_apigatewayv2_api.hitl[0].id
+  route_key          = "ANY /{proxy+}"
+  authorization_type = "AWS_IAM"
+  target             = "integrations/${aws_apigatewayv2_integration.hitl_lambda[0].id}"
+}
+
+resource "aws_apigatewayv2_route" "hitl_root" {
+  count              = local.deploy_lambdas && var.enable_hitl_api_gateway ? 1 : 0
+  api_id             = aws_apigatewayv2_api.hitl[0].id
+  route_key          = "GET /"
+  authorization_type = "AWS_IAM"
+  target             = "integrations/${aws_apigatewayv2_integration.hitl_lambda[0].id}"
+}
+
+resource "aws_apigatewayv2_stage" "hitl" {
+  count       = local.deploy_lambdas && var.enable_hitl_api_gateway ? 1 : 0
+  api_id      = aws_apigatewayv2_api.hitl[0].id
+  name        = "$default"
+  auto_deploy = true
+
+  default_route_settings {
+    throttling_burst_limit = 50
+    throttling_rate_limit  = 25
+  }
+
+  access_log_settings {
+    destination_arn = aws_cloudwatch_log_group.hitl_api[0].arn
+    format = jsonencode({
+      requestId      = "$context.requestId"
+      ip             = "$context.identity.sourceIp"
+      requestTime    = "$context.requestTime"
+      httpMethod     = "$context.httpMethod"
+      routeKey       = "$context.routeKey"
+      status         = "$context.status"
+      responseLength = "$context.responseLength"
+    })
+  }
+}
+
+resource "aws_lambda_permission" "hitl_apigw" {
+  count         = local.deploy_lambdas && var.enable_hitl_api_gateway ? 1 : 0
+  statement_id  = "AllowExecutionFromAPIGateway"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.stage["hitl_api"].function_name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_apigatewayv2_api.hitl[0].execution_arn}/*/*"
+}
+
+# ==============================================================================
+# 5. AWS Resource Group (Unified Service Visibility by Project + Stage Tags)
 # ==============================================================================
 
 resource "aws_resourcegroups_group" "project" {

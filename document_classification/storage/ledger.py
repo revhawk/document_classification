@@ -134,6 +134,9 @@ class SQLiteLedgerStore:
                     doc_date TEXT,
                     doc_ref_id TEXT,
                     total_amount TEXT,
+                    has_pii INTEGER DEFAULT 0,
+                    pii_types TEXT,
+                    simhash64 TEXT,
                     classification_source TEXT,
                     reasoning TEXT,
                     sidecar_uri TEXT,
@@ -180,6 +183,7 @@ class SQLiteLedgerStore:
         else:
             d["extracted_entities"] = {}
         d["is_duplicate"] = bool(d.get("is_duplicate"))
+        d["has_pii"] = bool(d.get("has_pii"))
         return d
 
     def put_record(self, record: Dict[str, Any]) -> None:
@@ -208,13 +212,14 @@ class SQLiteLedgerStore:
                         model_confidence, entity_match_score, weighted_confidence,
                         runner_up_category, runner_up_score, margin, readability_score, in_scope_score,
                         extracted_entities_json, doc_date, doc_ref_id, total_amount,
+                        has_pii, pii_types, simhash64,
                         classification_source, reasoning, sidecar_uri,
                         hitl_status, hitl_reviewer, hitl_override_route, hitl_override_target_path,
                         hitl_override_reason, hitl_reviewed_at,
                         final_route, final_target_path, final_action_code, error_log, updated_at
                     ) VALUES (
                         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                     )
                     """,
                     (
@@ -251,6 +256,9 @@ class SQLiteLedgerStore:
                         rec.get("total_amount")
                         or ent_dict.get("total_amount")
                         or ent_dict.get("currency_amount"),
+                        1 if rec.get("has_pii") else 0,
+                        rec.get("pii_types") or "",
+                        rec.get("simhash64"),
                         rec.get("classification_source"),
                         rec.get("reasoning"),
                         rec.get("sidecar_uri"),

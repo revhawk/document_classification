@@ -269,10 +269,10 @@ async def test_batch_dedup_collisions_empty_dir_and_validation(tmp_path):
     f2 = in_dir / "dept_b" / "INVOICE.PDF"
     make_text_pdf(str(f1), "Accounts Payable Vendor Invoice #5501 Total GBP 990.00 Net 30 Days")
     f2.write_bytes(f1.read_bytes())
-    (in_dir / "dept_a" / "budget.xlsx").write_bytes(b"fake spreadsheet" * 20)
+    (in_dir / "dept_a" / "deck.pptx").write_bytes(b"fake slides" * 20)
 
     files, unsupported = discover_files(str(in_dir))
-    assert len(files) == 2 and unsupported == {".xlsx": 1}
+    assert len(files) == 2 and unsupported == {".pptx": 1}
 
     pf_df = run_preflight_scan(str(in_dir), catalog_path=CATALOG_PATH, output_csv=str(tmp_path / "pf.csv"))
     assert int(pf_df["is_duplicate"].sum()) == 1
@@ -333,3 +333,117 @@ async def test_batch_dedup_collisions_empty_dir_and_validation(tmp_path):
         classifier_override=ScriptedClassifier([], fail_with=RuntimeError("ThrottlingException")),
     )
     assert df_err.iloc[0]["action_code"] == "PROCESSING_ERROR"
+
+
+@pytest.mark.asyncio
+async def test_eml_xlsx_simhash_microbatch_and_opentext_cost_excel_sheets(tmp_path):
+    import openpyxl
+
+    from document_classification.classification.backends import MockClassifier
+    from document_classification.classification.catalog import load_catalog
+    from document_classification.pipeline.stages import (
+        run_classify_batch,
+        run_export_excel,
+        run_triage_extract_batch,
+    )
+    from document_classification.storage.ledger import SQLiteLedgerStore
+    from document_classification.storage.progress import LocalProgressEventStore
+    from document_classification.storage.sidecar import LocalSidecarStore
+
+    # 1. Create .eml and .xlsx inside meaningful parent folders + 2 near-duplicate template invoices
+    fin_dir = tmp_path / "Finance" / "Accounts_Payable"
+    fin_dir.mkdir(parents=True)
+
+    eml_path = fin_dir / "vendor_invoice_email.eml"
+    eml_path.write_text(
+        "From: billing@acmesupplies.co.uk\n"
+        "To: ap@clientcorp.co.uk\n"
+        "Subject: Vendor Invoice INV-2025-7788 Payment Due\n"
+        "Date: Tue, 14 Jan 2025 10:00:00 +0000\n"
+        "Content-Type: text/plain; charset=utf-8\n\n"
+        "Please find Vendor Invoice INV-2025-7788 for GBP 2,400.00 payable Net 30 days. "
+        "Contact billing@acmesupplies.co.uk with any remittance questions.\n",
+        encoding="utf-8",
+    )
+
+    xlsx_path = fin_dir / "monthly_utility_bills.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Utility_Bills"
+    ws.append(["Account Number", "Utility Provider", "Billing Period", "Amount Due"])
+    ws.append(["UT-88210", "Thames Electric & Water Utility Bill", "2025-02-01", "£645.20"])
+    ws.append(["UT-88211", "Thames Electric & Water Utility Bill", "2025-03-01", "£612.80"])
+    wb.save(str(xlsx_path))
+    wb.close()
+
+    template_body = (
+        "ACME SUPPLIES LIMITED COMMERCIAL VENDOR INVOICE\n"
+        "Invoice Number: {inv}\n"
+        "Invoice Date: {dt}\n"
+        "Bill To: Client Operations Limited\n"
+        "Payment Terms: Net 30 Days from invoice date\n"
+        "Total Amount Due: {amt}\n"
+        "Please remit via BACS transfer and quote your invoice reference on all payment notices.\n"
+    )
+    inv1 = fin_dir / "acme_inv_1.txt"
+    inv2 = fin_dir / "acme_inv_2.txt"
+    inv1.write_text(template_body.format(inv="INV-2025-1001", dt="2025-01-10", amt="£1,200.00"), encoding="utf-8")
+    inv2.write_text(template_body.format(inv="INV-2025-9999", dt="2025-11-22", amt="£8,750.00"), encoding="utf-8")
+
+    # Verify .eml and .xlsx extract cleanly with metadata & folder tokens
+    sig_eml = extract_document_signature(str(eml_path))
+    assert sig_eml["triage_status"] == "ok"
+    assert sig_eml["parent_folder_tokens"][-2:] == ["Finance", "Accounts_Payable"]
+    assert "subject" in sig_eml["doc_metadata"]
+
+    sig_xlsx = extract_document_signature(str(xlsx_path))
+    assert sig_xlsx["triage_status"] == "ok"
+    assert "Utility_Bills" in sig_xlsx["doc_metadata"].get("sheet_names", "")
+
+    # 2. Run Option 2 stages & confirm SimHash saved 1 LLM call on the near-duplicate invoice
+    catalog = load_catalog(CATALOG_PATH)
+    work_dir = str(tmp_path / "work")
+    sidecars = LocalSidecarStore(work_dir)
+    ledger = SQLiteLedgerStore(os.path.join(work_dir, "doc_ledger.db"))
+    progress = LocalProgressEventStore(work_dir)
+
+    items = [{"source_path": str(p)} for p in (eml_path, xlsx_path, inv1, inv2)]
+    progress.init_run("run-b-test", total_discovered=len(items))
+
+    triage_out = await run_triage_extract_batch(
+        items, run_id="run-b-test", catalog=catalog, sidecar_store=sidecars, ledger_store=ledger, progress_store=progress
+    )
+    clf_out = await run_classify_batch(
+        triage_out,
+        catalog=catalog,
+        sidecar_store=sidecars,
+        ledger_store=ledger,
+        classifier=MockClassifier(region="eu-west-2"),
+        progress_store=progress,
+    )
+    assert clf_out["deltas"]["simhash_saved_count"] == 1
+
+    out_xlsx = str(tmp_path / "manifest.xlsx")
+    out_csv = str(tmp_path / "manifest.csv")
+    run_export_excel(
+        run_id="run-b-test",
+        ledger_store=ledger,
+        progress_store=progress,
+        output_excel=out_xlsx,
+        output_csv=out_csv,
+        sample_csv=str(tmp_path / "sample.csv"),
+    )
+
+    # 3. Verify OpenText columns, PII flag, and 5th Excel sheet Cost_And_Savings
+    import pandas as pd
+
+    df = pd.read_csv(out_csv)
+    for col in ("has_pii", "pii_types_detected", "OT_Document_Type", "OT_Date", "OT_Reference_ID", "OT_Amount"):
+        assert col in df.columns
+    eml_row = df[df["file_name"] == "vendor_invoice_email.eml"].iloc[0]
+    assert bool(eml_row["has_pii"]) is True and "EMAIL" in str(eml_row["pii_types_detected"])
+
+    wb_out = openpyxl.load_workbook(out_xlsx, read_only=True)
+    assert "Cost_And_Savings" in wb_out.sheetnames
+    wb_out.close()
+

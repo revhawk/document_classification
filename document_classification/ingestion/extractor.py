@@ -16,20 +16,43 @@ Includes:
 
 from __future__ import annotations
 
+import email
 import hashlib
 import os
+import re
 import xml.etree.ElementTree as ET
 import zipfile
-from typing import Any, Dict, Optional
+from email import policy as email_policy
+from typing import Any, Dict, List, Optional
 
 import pymupdf
 from bs4 import BeautifulSoup
 
 from document_classification.ingestion.ocr_hooks import OCRHook, StubOCRHook
 
-SUPPORTED_EXTENSIONS: frozenset[str] = frozenset({".pdf", ".html", ".htm", ".docx", ".txt"})
+SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
+    {".pdf", ".html", ".htm", ".docx", ".txt", ".eml", ".xlsx"}
+)
 
 _DOCX_NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+_IGNORED_FOLDER_TOKENS: frozenset[str] = frozenset(
+    {"", "tmp", "var", "data", "input", "work", "home", "users", "s3", "bucket", "holdout", "dev"}
+)
+
+
+def extract_parent_folder_tokens(file_path: str, max_levels: int = 3) -> List[str]:
+    """Harvest up to `max_levels` meaningful parent directory names as £0 classification signals."""
+    norm = str(file_path or "").replace("\\", "/")
+    if norm.startswith("s3://"):
+        norm = norm[5:]
+    parts = [p.strip() for p in norm.split("/")[:-1] if p.strip()]
+    cleaned: List[str] = []
+    for seg in parts:
+        low = seg.lower()
+        if low in _IGNORED_FOLDER_TOKENS or re.fullmatch(r"[a-z]:", low):
+            continue
+        cleaned.append(seg[:64])
+    return cleaned[-max_levels:]
 
 
 def compute_sha256(file_path: str, chunk_size: int = 65536) -> str:
@@ -124,8 +147,9 @@ def _safe_parse_xml(xml_bytes: bytes) -> ET.Element:
     return ET.fromstring(xml_bytes)  # nosec B314
 
 
-def _extract_docx(file_path: str, max_bytes: int) -> tuple[str, str, str]:
-    """Extract title, top heading, and full text (paragraphs + tables + headers) from DOCX."""
+def _extract_docx(file_path: str, max_bytes: int) -> tuple[str, str, str, Dict[str, str]]:
+    """Extract title, top heading, full text (paragraphs + tables + headers), and embedded metadata from DOCX."""
+    doc_meta: Dict[str, str] = {}
     # Prefer python-docx when available; fall back to stdlib ZIP/XML parser
     try:
         from docx import Document  # type: ignore
@@ -155,9 +179,15 @@ def _extract_docx(file_path: str, max_bytes: int) -> tuple[str, str, str]:
                     parts.append(" | ".join(cells))
 
         top_heading = para_texts[0] if para_texts else (parts[0] if parts else "")
-        meta_title = (doc.core_properties.title or "").strip() if doc.core_properties else ""
+        cp = doc.core_properties
+        meta_title = (cp.title or "").strip() if cp else ""
+        if cp:
+            for k in ("author", "subject", "keywords", "category"):
+                val = str(getattr(cp, k, "") or "").strip()
+                if val:
+                    doc_meta[k] = val[:160]
         title = meta_title or top_heading
-        return title, top_heading, "\n".join(parts)
+        return title, top_heading, "\n".join(parts), doc_meta
     except ImportError:
         pass
 
@@ -173,9 +203,14 @@ def _extract_docx(file_path: str, max_bytes: int) -> tuple[str, str, str]:
         if "docProps/core.xml" in zf.namelist():
             core_root = _safe_parse_xml(zf.read("docProps/core.xml"))
             for elem in core_root.iter():
-                if elem.tag.endswith("}title") and elem.text and elem.text.strip():
-                    meta_title = elem.text.strip()
-                    break
+                tag_local = elem.tag.rsplit("}", 1)[-1].lower()
+                val = (elem.text or "").strip()
+                if not val:
+                    continue
+                if tag_local == "title" and not meta_title:
+                    meta_title = val
+                elif tag_local in ("creator", "subject", "keywords", "category"):
+                    doc_meta["author" if tag_local == "creator" else tag_local] = val[:160]
 
         parts = []
         xml_targets = [
@@ -194,7 +229,98 @@ def _extract_docx(file_path: str, max_bytes: int) -> tuple[str, str, str]:
 
         top_heading = parts[0] if parts else ""
         title = meta_title or top_heading
-        return title, top_heading, "\n".join(parts)
+        return title, top_heading, "\n".join(parts), doc_meta
+
+
+def _extract_eml(file_path: str, max_bytes: int) -> tuple[str, str, str, Dict[str, str]]:
+    """Pure-stdlib RFC-5322 email (.eml) extractor (zero extra dependencies)."""
+    with open(file_path, "rb") as f:
+        raw = f.read(max_bytes)
+    msg = email.message_from_bytes(raw, policy=email_policy.default)
+    subject = str(msg.get("subject") or "").strip()
+    meta: Dict[str, str] = {}
+    for hdr, key in (("from", "from"), ("to", "to"), ("date", "date"), ("subject", "subject")):
+        val = str(msg.get(hdr) or "").strip()
+        if val:
+            meta[key] = val[:160]
+
+    body_parts: List[str] = []
+    if subject:
+        body_parts.append(f"Subject: {subject}")
+    if msg.is_multipart():
+        for part in msg.walk():
+            ctype = part.get_content_type()
+            disp = str(part.get("Content-Disposition") or "").lower()
+            if "attachment" in disp:
+                fname = part.get_filename()
+                if fname:
+                    body_parts.append(f"Attachment: {fname}")
+                continue
+            if ctype == "text/plain":
+                payload = part.get_payload(decode=True)
+                if isinstance(payload, bytes):
+                    body_parts.append(_decode_bytes_with_fallback(payload).strip())
+            elif ctype == "text/html" and len(body_parts) <= 1:
+                payload = part.get_payload(decode=True)
+                if isinstance(payload, bytes):
+                    soup = BeautifulSoup(_decode_bytes_with_fallback(payload), "html.parser")
+                    for noisy in soup(["script", "style", "noscript"]):
+                        noisy.decompose()
+                    body_parts.append(soup.get_text(" ", strip=True))
+    else:
+        payload = msg.get_payload(decode=True)
+        if isinstance(payload, bytes):
+            txt = _decode_bytes_with_fallback(payload)
+            if msg.get_content_type() == "text/html":
+                soup = BeautifulSoup(txt, "html.parser")
+                for noisy in soup(["script", "style", "noscript"]):
+                    noisy.decompose()
+                txt = soup.get_text(" ", strip=True)
+            body_parts.append(txt.strip())
+
+    full_text = "\n".join(p for p in body_parts if p).strip()
+    top_heading = subject or (full_text.splitlines()[0] if full_text else "")
+    return subject or top_heading, top_heading, full_text, meta
+
+
+def _extract_xlsx(
+    file_path: str, max_rows: int = 150, max_cols: int = 20
+) -> tuple[str, str, str, Dict[str, str]]:
+    """Streaming read-only Excel (.xlsx) extractor using openpyxl (already installed)."""
+    import openpyxl
+
+    wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
+    try:
+        sheet_names = list(wb.sheetnames)
+        meta: Dict[str, str] = {"sheet_names": ", ".join(sheet_names[:10])}
+        props = getattr(wb, "properties", None)
+        meta_title = ""
+        if props:
+            meta_title = str(getattr(props, "title", "") or "").strip()
+            for attr, key in (("creator", "author"), ("subject", "subject"), ("keywords", "keywords")):
+                val = str(getattr(props, attr, "") or "").strip()
+                if val:
+                    meta[key] = val[:160]
+
+        parts: List[str] = [f"Workbook Sheets: {', '.join(sheet_names[:10])}"]
+        rows_collected = 0
+        for sname in sheet_names[:5]:
+            ws = wb[sname]
+            parts.append(f"--- Sheet: {sname} ---")
+            for row in ws.iter_rows(max_row=max_rows, max_col=max_cols, values_only=True):
+                vals = [str(v).strip() for v in row if v is not None and str(v).strip()]
+                if vals:
+                    parts.append(" | ".join(vals))
+                    rows_collected += 1
+                    if rows_collected >= max_rows:
+                        break
+            if rows_collected >= max_rows:
+                break
+
+        top_heading = meta_title or (sheet_names[0] if sheet_names else "")
+        return meta_title or top_heading, top_heading, "\n".join(parts), meta
+    finally:
+        wb.close()
 
 
 def extract_document_signature(
@@ -221,6 +347,7 @@ def extract_document_signature(
     """
     file_name = os.path.basename(file_path)
     ext = os.path.splitext(file_path)[1].lower()
+    folder_tokens = extract_parent_folder_tokens(file_path)
 
     def _fail(
         triage_status: str,
@@ -238,6 +365,8 @@ def extract_document_signature(
             "mime_type": mime_type,
             "title": "",
             "top_heading": "",
+            "parent_folder_tokens": folder_tokens,
+            "doc_metadata": {},
             "text_snippet": "",
             "text_length": 0,
             "triage_status": triage_status,
@@ -277,6 +406,7 @@ def extract_document_signature(
     title = ""
     top_heading = ""
     raw_text = ""
+    doc_metadata: Dict[str, str] = {}
     triage_status = "ok"
     ocr_engine: Optional[str] = None
 
@@ -327,6 +457,10 @@ def extract_document_signature(
                 top_heading = _extract_pdf_top_heading(doc[0])
                 meta = doc.metadata or {}
                 title = (meta.get("title") or "").strip() or top_heading
+                for mk in ("author", "subject", "keywords", "creator"):
+                    mv = str(meta.get(mk) or "").strip()
+                    if mv:
+                        doc_metadata[mk] = mv[:160]
 
             # PDF Triage: if minimal text and embedded images exist -> scanned PDF -> OCR hook
             clean_check = " ".join(raw_text.split())
@@ -357,6 +491,11 @@ def extract_document_signature(
                 html_str = _decode_bytes_with_fallback(f.read(max_bytes))
             soup = BeautifulSoup(html_str, "html.parser")
             title = soup.title.get_text(strip=True) if soup.title else ""
+            for mtag in soup.find_all("meta"):
+                mname = str(mtag.get("name") or "").strip().lower()
+                mcontent = str(mtag.get("content") or "").strip()
+                if mname in ("author", "description", "keywords", "subject") and mcontent:
+                    doc_metadata[mname] = mcontent[:160]
             h1 = soup.find("h1")
             top_heading = h1.get_text(" ", strip=True) if h1 else ""
             for noisy in soup(["script", "style", "noscript", "svg", "nav"]):
@@ -364,7 +503,13 @@ def extract_document_signature(
             raw_text = soup.get_text(separator=" ", strip=True)
 
         elif ext == ".docx":
-            title, top_heading, raw_text = _extract_docx(file_path, max_bytes=max_bytes)
+            title, top_heading, raw_text, doc_metadata = _extract_docx(file_path, max_bytes=max_bytes)
+
+        elif ext == ".eml":
+            title, top_heading, raw_text, doc_metadata = _extract_eml(file_path, max_bytes=max_bytes)
+
+        elif ext == ".xlsx":
+            title, top_heading, raw_text, doc_metadata = _extract_xlsx(file_path)
 
         elif ext == ".txt":
             with open(file_path, "rb") as f:
@@ -402,6 +547,8 @@ def extract_document_signature(
         "mime_type": mime_type,
         "title": title[:200],
         "top_heading": top_heading[:200],
+        "parent_folder_tokens": folder_tokens,
+        "doc_metadata": doc_metadata,
         "text_snippet": snippet,
         "text_length": text_len,
         "triage_status": triage_status,

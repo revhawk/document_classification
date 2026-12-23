@@ -63,6 +63,7 @@ def _sidecar_to_ledger_record(sc: Dict[str, Any], sidecar_uri: str) -> Dict[str,
     ent = sc.get("entities", {})
     ocr = sc.get("ocr", {})
     hitl = sc.get("hitl", {})
+    pii = sc.get("pii") or {}
     return {
         "file_id": sc["file_id"],
         "run_id": sc.get("run_id"),
@@ -77,6 +78,9 @@ def _sidecar_to_ledger_record(sc: Dict[str, Any], sidecar_uri: str) -> Dict[str,
         "triage_status": ext.get("triage_status"),
         "ocr_engine": ocr.get("engine"),
         "is_duplicate": False,
+        "has_pii": bool(pii.get("has_pii", False)),
+        "pii_types": ", ".join(pii.get("types") or []),
+        "simhash64": sc.get("simhash64"),
         "action_code": clf.get("action_code"),
         "assigned_category": clf.get("assigned_category"),
         "computed_route": clf.get("computed_route"),

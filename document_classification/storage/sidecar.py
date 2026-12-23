@@ -67,6 +67,20 @@ def redact_pii_text(text: str) -> str:
     return masked
 
 
+def detect_pii_summary(text: str) -> Dict[str, Any]:
+    """Count PII categories without storing raw PII values (GDPR/compliance heatmap)."""
+    if not text:
+        return {"has_pii": False, "types": [], "counts": {}}
+    counts: Dict[str, int] = {}
+    for label, pattern in _PII_PATTERNS:
+        hits = len(pattern.findall(text))
+        if hits > 0:
+            short_name = label.removeprefix("REDACTED_")
+            counts[short_name] = hits
+    types = sorted(counts.keys())
+    return {"has_pii": bool(types), "types": types, "counts": counts}
+
+
 def sidecar_relative_key(file_id: str, *, compressed: bool = False) -> str:
     shard = file_id[:2] if len(file_id) >= 2 else "00"
     ext = ".json.gz" if compressed else ".json"
@@ -100,6 +114,8 @@ def new_sidecar(
         "format_ext": format_ext,
         "catalog_version": catalog_version,
         "stage": "DISCOVERED",
+        "simhash64": None,
+        "pii": {"has_pii": False, "types": [], "counts": {}},
         "extraction": {},
         "ocr": {"performed": False, "engine": None, "confidence": None, "pages_processed": 0},
         "entities": {"extracted": {}, "entity_match_score": 0.0, "matched_fields": []},

@@ -325,3 +325,142 @@ def test_individual_progress_event_files_speed_first_and_restart_cap(tmp_path):
     assert snap["stage_pct"]["classify"] == 100.0
     assert snap["automated_completed_total"] == 100
 
+
+def test_simhash_boilerplate_clustering_and_pii_summary():
+    from document_classification.ingestion.extractor import extract_parent_folder_tokens
+    from document_classification.ingestion.simhash import (
+        cluster_near_duplicates,
+        compute_simhash64,
+        hamming_distance,
+    )
+    from document_classification.storage.sidecar import detect_pii_summary
+
+    inv_a = (
+        "ACME SUPPLIES LTD VENDOR TAX INVOICE Invoice Number INV-1001 Date 2025-01-14 "
+        "Bill To Client Operations Ltd Payment Terms Net 30 Days Subtotal £1,250.00 VAT £250.00 Total Due £1,500.00 "
+        "Please remit payment via BACS quoting the invoice reference number on all remittance advice."
+    )
+    inv_b = (
+        "ACME SUPPLIES LTD VENDOR TAX INVOICE Invoice Number INV-9842 Date 2025-11-29 "
+        "Bill To Client Operations Ltd Payment Terms Net 30 Days Subtotal £4,800.00 VAT £960.00 Total Due £5,760.00 "
+        "Please remit payment via BACS quoting the invoice reference number on all remittance advice."
+    )
+    nda = (
+        "MUTUAL NON-DISCLOSURE AGREEMENT CONFIDENTIALITY OBLIGATIONS Governing Law England and Wales "
+        "The Receiving Party shall hold all Confidential Information in strict confidence for five years."
+    )
+
+    fp_a = compute_simhash64(inv_a)
+    fp_b = compute_simhash64(inv_b)
+    fp_nda = compute_simhash64(nda)
+    assert fp_a and fp_b and fp_nda
+    assert hamming_distance(fp_a, fp_b) <= 4
+    assert hamming_distance(fp_a, fp_nda) > 8
+
+    clusters = cluster_near_duplicates([("d1", fp_a), ("d2", fp_b), ("d3", fp_nda)], max_hamming=4)
+    assert clusters["d1"] == "d1" and clusters["d2"] == "d1" and clusters["d3"] == "d3"
+
+    pii = detect_pii_summary("Contact jane.doe@example.co.uk with NINO AB 12 34 56 C and sort code 20-40-60.")
+    assert pii["has_pii"] is True
+    assert set(pii["types"]) >= {"EMAIL", "UK_NINO", "SORT_ACCT"}
+
+    tokens = extract_parent_folder_tokens("/data/input/Finance/Accounts_Payable/2025/inv_1001.pdf")
+    assert tokens == ["Finance", "Accounts_Payable", "2025"]
+
+
+@pytest.mark.asyncio
+async def test_bedrock_microbatch_packs_multiple_docs_and_amortizes_tokens():
+    from document_classification.classification.backends import AWSBedrockClassifier
+
+    class FakeBedrockRuntime:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def converse(self, **kwargs):
+            self.calls += 1
+            return {
+                "usage": {"inputTokens": 400, "outputTokens": 120, "cacheReadInputTokens": 300},
+                "output": {
+                    "message": {
+                        "content": [
+                            {
+                                "toolUse": {
+                                    "name": "classify_document_batch",
+                                    "input": {
+                                        "results": [
+                                            {
+                                                "doc_id": "d1",
+                                                "selected_choice": "Finance/Accounts_Payable/Vendor_Invoices",
+                                                "confidence": 0.94,
+                                                "probabilities": {
+                                                    "Finance/Accounts_Payable/Vendor_Invoices": 0.94,
+                                                    "Legal/Contracts/NDAs": 0.06,
+                                                },
+                                                "is_readable": 0.99,
+                                                "in_scope": 0.98,
+                                                "reasoning": "Invoice match",
+                                                "extracted_entities": {"invoice_number": "INV-101"},
+                                            },
+                                            {
+                                                "doc_id": "d2",
+                                                "selected_choice": "Legal/Contracts/NDAs",
+                                                "confidence": 0.91,
+                                                "probabilities": {
+                                                    "Legal/Contracts/NDAs": 0.91,
+                                                    "Finance/Accounts_Payable/Vendor_Invoices": 0.09,
+                                                },
+                                                "is_readable": 0.98,
+                                                "in_scope": 0.97,
+                                                "reasoning": "NDA match",
+                                                "extracted_entities": {},
+                                            },
+                                        ]
+                                    },
+                                }
+                            }
+                        ]
+                    }
+                },
+            }
+
+    fake = FakeBedrockRuntime()
+    clf = AWSBedrockClassifier(
+        model_id="mistral.ministral-3-8b-instruct",
+        region="eu-west-2",
+        client=fake,
+        enable_prompt_caching=True,
+    )
+    out = await clf.classify_batch(
+        documents=[("d1", "Vendor Invoice INV-101"), ("d2", "Mutual NDA Confidentiality")],
+        instructions="Classify documents",
+        criteria={
+            "Finance/Accounts_Payable/Vendor_Invoices": "Vendor invoices",
+            "Legal/Contracts/NDAs": "Non-disclosure agreements",
+        },
+        evaluate_readability=True,
+        evaluate_in_scope=True,
+    )
+    assert fake.calls == 1
+    assert set(out.keys()) == {"d1", "d2"}
+    assert out["d1"].selected_choice == "Finance/Accounts_Payable/Vendor_Invoices"
+    assert out["d1"].input_tokens == 200 and out["d1"].cache_read_tokens == 150
+    assert out["d2"].selected_choice == "Legal/Contracts/NDAs"
+
+
+@pytest.mark.asyncio
+async def test_aimd_adaptive_rate_limiter_halves_on_throttle_and_recovers():
+    from document_classification.classification.microbatch import AdaptiveRateLimiter, limiter_slot
+
+    limiter = AdaptiveRateLimiter(initial_limit=8, min_limit=2, max_limit=12, increase_every=2)
+    with pytest.raises(RuntimeError):
+        async with limiter_slot(limiter):
+            raise RuntimeError("ThrottlingException: Rate exceeded")
+    assert limiter.current_limit == 4
+    assert limiter.throttle_events == 1
+
+    for _ in range(2):
+        async with limiter_slot(limiter):
+            pass
+    assert limiter.current_limit == 5
+
+
